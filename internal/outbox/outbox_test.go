@@ -5,7 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klppl/klistr/internal/db"
 	_ "modernc.org/sqlite"
+	"path/filepath"
+	"sync"
 )
 
 // testQueue creates an in-memory SQLite queue for testing.
@@ -399,5 +402,95 @@ func TestKill(t *testing.T) {
 	}
 	if item.LastError != "permanent rejection" {
 		t.Errorf("last_error = %q, want 'permanent rejection'", item.LastError)
+	}
+}
+
+// TestFailFollowsBackoffSchedule checks that each failure schedules the retry
+// the same distance out as DefaultBackoff says for the upcoming attempt.
+func TestFailFollowsBackoffSchedule(t *testing.T) {
+	q := testQueue(t)
+	id, _ := q.Enqueue(Item{DestType: "ap", DestURL: "https://a.com", Payload: "{}", MaxAttempts: 10})
+
+	for attempts := 1; attempts <= 7; attempts++ {
+		before := time.Now().UTC()
+		if err := q.Fail(id, "boom"); err != nil {
+			t.Fatal(err)
+		}
+		item, err := q.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Attempts != attempts || item.Status != StatusPending {
+			t.Fatalf("after %d failures: attempts=%d status=%q", attempts, item.Attempts, item.Status)
+		}
+		want := DefaultBackoff(attempts + 1)
+		got := item.NextRetryAt.Sub(before)
+		if got < want || got > want+5*time.Second {
+			t.Errorf("after %d failures: retry in %v, want about %v", attempts, got, want)
+		}
+	}
+}
+
+func TestFailAndKillUnknownItem(t *testing.T) {
+	q := testQueue(t)
+	if err := q.Fail(999, "x"); err == nil {
+		t.Error("Fail on a missing item should return an error")
+	}
+	if err := q.Kill(999, "x"); err == nil {
+		t.Error("Kill on a missing item should return an error")
+	}
+}
+
+// TestClaimConcurrentNoDoubleClaim runs several workers against a file-backed
+// database with a real connection pool and checks every item is claimed once.
+func TestClaimConcurrentNoDoubleClaim(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "outbox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	q := NewQueue(store.DB(), store.Driver())
+	if err := q.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	const items, workers = 200, 8
+	for i := 0; i < items; i++ {
+		if _, err := q.Enqueue(Item{DestType: "ap", DestURL: "https://a.com", Payload: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	seen := make(map[int64]int)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				item, ok, err := q.Claim("ap")
+				if err != nil {
+					t.Errorf("claim: %v", err)
+					return
+				}
+				if !ok {
+					return
+				}
+				mu.Lock()
+				seen[item.ID]++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(seen) != items {
+		t.Errorf("claimed %d distinct items, want %d", len(seen), items)
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Errorf("item %d claimed %d times", id, n)
+		}
 	}
 }

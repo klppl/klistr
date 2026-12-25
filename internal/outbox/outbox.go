@@ -184,18 +184,20 @@ func (q *Queue) Enqueue(item Item) (int64, error) {
 // dest_type whose next_retry_at has passed, and marks it as claimed.
 // Returns (item, true, nil) on success, (zero, false, nil) if nothing to claim.
 //
-// The idle path (most polls in steady state) is a single non-transactional
-// SELECT — no BEGIN/COMMIT, no ROLLBACK. Only when a candidate exists do we
-// take the transaction cost.
+// The idle path (most polls in steady state) is a single read-only SELECT, so
+// idle workers never contend for the write lock. Only when a candidate exists
+// do we issue the claiming UPDATE, which selects, marks and returns the row in
+// one statement.
 func (q *Queue) Claim(destType string) (Item, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
-	// ── Probe (no tx). The vast majority of polls hit this with ErrNoRows. ──
-	probeQ := q.rebind(`SELECT id FROM outbox
-			WHERE status = 'pending' AND dest_type = ? AND next_retry_at <= ?
-			ORDER BY priority, next_retry_at LIMIT 1`)
+	const candidate = `SELECT id FROM outbox
+		WHERE status = 'pending' AND dest_type = ? AND next_retry_at <= ?
+		ORDER BY priority, next_retry_at LIMIT 1`
+
+	// ── Probe (read-only). The vast majority of polls end here with ErrNoRows. ──
 	var probeID int64
-	err := q.db.QueryRow(probeQ, destType, now).Scan(&probeID)
+	err := q.db.QueryRow(q.rebind(candidate), destType, now).Scan(&probeID)
 	if err == sql.ErrNoRows {
 		return Item{}, false, nil
 	}
@@ -203,47 +205,27 @@ func (q *Queue) Claim(destType string) (Item, bool, error) {
 		return Item{}, false, fmt.Errorf("outbox claim probe: %w", err)
 	}
 
-	// ── A candidate exists. Atomically claim under a transaction. ──
-	tx, err := q.db.Begin()
-	if err != nil {
-		return Item{}, false, err
+	// ── A candidate exists. Claim it in a single statement. ──
+	// SQLite runs the statement under its single write lock; PostgreSQL needs
+	// SKIP LOCKED so concurrent workers pick different rows instead of waiting.
+	// The status re-check guards the PostgreSQL case where the subquery ran
+	// against a snapshot taken before a concurrent claim committed.
+	sub := candidate
+	if q.driver != "sqlite" {
+		sub += ` FOR UPDATE SKIP LOCKED`
 	}
-	defer tx.Rollback()
-
-	var selectQ string
-	if q.driver == "sqlite" {
-		selectQ = `SELECT id FROM outbox
-			WHERE status = 'pending' AND dest_type = ? AND next_retry_at <= ?
-			ORDER BY priority, next_retry_at LIMIT 1`
-	} else {
-		selectQ = `SELECT id FROM outbox
-			WHERE status = 'pending' AND dest_type = $1 AND next_retry_at <= $2
-			ORDER BY priority, next_retry_at LIMIT 1
-			FOR UPDATE SKIP LOCKED`
-	}
-
-	var id int64
-	err = tx.QueryRow(selectQ, destType, now).Scan(&id)
+	row := q.db.QueryRow(q.rebind(`UPDATE outbox SET status = 'claimed', claimed_at = ?
+		WHERE status = 'pending' AND id = (`+sub+`)
+		RETURNING `+itemColumns), now, destType, now)
+	item, err := scanItem(row)
 	if err == sql.ErrNoRows {
-		// Another worker claimed it between our probe and the tx — nothing to do.
+		// Another worker claimed it between our probe and the update.
 		return Item{}, false, nil
 	}
 	if err != nil {
-		return Item{}, false, fmt.Errorf("outbox claim select: %w", err)
+		return Item{}, false, fmt.Errorf("outbox claim: %w", err)
 	}
-
-	claimedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	updateQ := q.rebind(`UPDATE outbox SET status = 'claimed', claimed_at = ? WHERE id = ?`)
-	if _, err := tx.Exec(updateQ, claimedAt, id); err != nil {
-		return Item{}, false, fmt.Errorf("outbox claim update: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return Item{}, false, err
-	}
-
-	item, err := q.Get(id)
-	return item, err == nil, err
+	return item, true, nil
 }
 
 // Complete marks an item as done.
@@ -257,26 +239,27 @@ func (q *Queue) Complete(id int64) error {
 // Fail records a delivery failure. If attempts reach max_attempts, the item
 // is dead-lettered. Otherwise it goes back to pending with the next backoff delay.
 func (q *Queue) Fail(id int64, errMsg string) error {
-	item, err := q.Get(id)
-	if err != nil {
-		return err
+	// One statement, so no read-then-write: the retry time for every possible
+	// new attempt count is passed in and the row picks its own.
+	now := time.Now().UTC()
+	var retryCase strings.Builder
+	args := []any{errMsg}
+	last := len(defaultSchedule) - 1
+	for attempts := 1; attempts < last; attempts++ {
+		fmt.Fprintf(&retryCase, " WHEN attempts + 1 = %d THEN ?", attempts)
+		// +1 because the backoff schedule is indexed by the upcoming attempt.
+		args = append(args, now.Add(DefaultBackoff(attempts+1)).Format(time.RFC3339Nano))
 	}
+	args = append(args, now.Add(DefaultBackoff(last+1)).Format(time.RFC3339Nano), id)
 
-	newAttempts := item.Attempts + 1
-	if newAttempts >= item.MaxAttempts {
-		// Dead letter.
-		query := q.rebind(`UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`)
-		_, err := q.db.Exec(query, newAttempts, errMsg, id)
-		return err
-	}
-
-	// Schedule retry.
-	delay := DefaultBackoff(newAttempts + 1) // +1 because attempt is 1-based for backoff
-	nextRetry := time.Now().UTC().Add(delay).Format(time.RFC3339Nano)
-
-	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?`)
-	_, err = q.db.Exec(query, newAttempts, errMsg, nextRetry, id)
-	return err
+	result, err := q.db.Exec(q.rebind(`UPDATE outbox SET
+			status = CASE WHEN attempts + 1 >= max_attempts THEN 'dead' ELSE 'pending' END,
+			last_error = ?,
+			next_retry_at = CASE WHEN attempts + 1 >= max_attempts THEN next_retry_at`+
+		retryCase.String()+` ELSE ? END,
+			attempts = attempts + 1
+		WHERE id = ?`), args...)
+	return expectOneRow(result, err, "fail", id)
 }
 
 // Reschedule puts a claimed item back to pending with a specific delay,
@@ -290,40 +273,53 @@ func (q *Queue) Reschedule(id int64, delay time.Duration) error {
 
 // Kill marks an item as dead immediately (permanent failure).
 func (q *Queue) Kill(id int64, errMsg string) error {
-	item, err := q.Get(id)
-	if err != nil {
-		return err
-	}
-	newAttempts := item.Attempts + 1
-	query := q.rebind(`UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`)
-	_, err = q.db.Exec(query, newAttempts, errMsg, id)
-	return err
+	result, err := q.db.Exec(q.rebind(
+		`UPDATE outbox SET status = 'dead', attempts = attempts + 1, last_error = ? WHERE id = ?`),
+		errMsg, id)
+	return expectOneRow(result, err, "kill", id)
 }
 
-// Get retrieves a single outbox item by ID.
-func (q *Queue) Get(id int64) (Item, error) {
-	query := q.rebind(`SELECT id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
-			next_retry_at, COALESCE(last_error, ''), created_at, completed_at, COALESCE(source_event_id, '')
-			FROM outbox WHERE id = ?`)
+// expectOneRow turns "no row updated" into an error for single-item updates.
+func expectOneRow(result sql.Result, err error, op string, id int64) error {
+	if err != nil {
+		return fmt.Errorf("outbox %s: %w", op, err)
+	}
+	if n, err := result.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("outbox %s: item %d not found", op, id)
+	}
+	return nil
+}
 
+// itemColumns is the column list read by scanItem.
+const itemColumns = `id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
+	next_retry_at, COALESCE(last_error, ''), created_at, completed_at, COALESCE(source_event_id, '')`
+
+// scanItem reads one row selected with itemColumns.
+func scanItem(row interface{ Scan(dest ...any) error }) (Item, error) {
 	var item Item
 	var nextRetry, createdAt string
 	var completedAt sql.NullString
-
-	err := q.db.QueryRow(query, id).Scan(
+	if err := row.Scan(
 		&item.ID, &item.DestType, &item.DestURL, &item.Payload,
 		&item.Priority, &item.Status, &item.Attempts, &item.MaxAttempts,
 		&nextRetry, &item.LastError, &createdAt, &completedAt, &item.SourceEventID,
-	)
-	if err != nil {
-		return Item{}, fmt.Errorf("outbox get: %w", err)
+	); err != nil {
+		return Item{}, err
 	}
-
 	item.NextRetryAt, _ = time.Parse(time.RFC3339Nano, nextRetry)
 	item.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 	if completedAt.Valid {
 		t, _ := time.Parse(time.RFC3339Nano, completedAt.String)
 		item.CompletedAt = &t
+	}
+	return item, nil
+}
+
+// Get retrieves a single outbox item by ID.
+func (q *Queue) Get(id int64) (Item, error) {
+	item, err := scanItem(q.db.QueryRow(q.rebind(`SELECT `+itemColumns+` FROM outbox WHERE id = ?`), id))
+	if err != nil {
+		return Item{}, fmt.Errorf("outbox get: %w", err)
 	}
 	return item, nil
 }
@@ -426,8 +422,7 @@ func (q *Queue) Cleanup(doneTTL, deadTTL time.Duration) (int64, error) {
 
 // DeadLetters returns all dead-lettered items, most recent first.
 func (q *Queue) DeadLetters() ([]Item, error) {
-	rows, err := q.db.Query(`SELECT id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
-		next_retry_at, COALESCE(last_error, ''), created_at, completed_at, COALESCE(source_event_id, '')
+	rows, err := q.db.Query(`SELECT ` + itemColumns + `
 		FROM outbox WHERE status = 'dead' ORDER BY created_at DESC LIMIT 100`)
 	if err != nil {
 		return nil, err
@@ -436,21 +431,9 @@ func (q *Queue) DeadLetters() ([]Item, error) {
 
 	var items []Item
 	for rows.Next() {
-		var item Item
-		var nextRetry, createdAt string
-		var completedAt sql.NullString
-		if err := rows.Scan(
-			&item.ID, &item.DestType, &item.DestURL, &item.Payload,
-			&item.Priority, &item.Status, &item.Attempts, &item.MaxAttempts,
-			&nextRetry, &item.LastError, &createdAt, &completedAt, &item.SourceEventID,
-		); err != nil {
+		item, err := scanItem(rows)
+		if err != nil {
 			return nil, err
-		}
-		item.NextRetryAt, _ = time.Parse(time.RFC3339Nano, nextRetry)
-		item.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
-		if completedAt.Valid {
-			t, _ := time.Parse(time.RFC3339Nano, completedAt.String)
-			item.CompletedAt = &t
 		}
 		items = append(items, item)
 	}

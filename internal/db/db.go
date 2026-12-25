@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"time"
 
@@ -39,6 +40,9 @@ type Store struct {
 //   - "postgres://..." → PostgreSQL
 func Open(databaseURL string) (*Store, error) {
 	driver, dsn := detectDriver(databaseURL)
+	if driver == "sqlite" {
+		dsn = sqliteDSN(dsn)
+	}
 
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
@@ -50,31 +54,11 @@ func Open(databaseURL string) (*Store, error) {
 	}
 
 	if driver == "sqlite" {
-		// WAL mode allows multiple concurrent readers alongside one writer.
-		// We allow a small connection pool so read-heavy operations (cache
-		// misses, stats, follower queries) can proceed in parallel instead of
-		// all queuing behind every write.  SQLite serialises writers itself;
-		// busy_timeout makes that serialisation graceful (retry for up to 5s)
-		// rather than immediately returning SQLITE_BUSY to the caller.
-		//
-		// For deployments receiving >~50 concurrent inbox activities, switch to
-		// PostgreSQL (already supported via DATABASE_URL=postgres://...) —
-		// SQLite's single-writer architecture is a hard ceiling that no tuning
-		// can fully remove.
-		const sqliteMaxConns = 4
+		// WAL lets readers run alongside the single writer, so a small pool
+		// is safe. The per-connection pragmas are set through the DSN (see
+		// sqliteDSN) so every pooled connection gets them.
 		db.SetMaxOpenConns(sqliteMaxConns)
 		db.SetMaxIdleConns(sqliteMaxConns)
-
-		for _, pragma := range []string{
-			"PRAGMA journal_mode=WAL",
-			"PRAGMA busy_timeout=5000", // ms; retries writes instead of SQLITE_BUSY
-			"PRAGMA foreign_keys=ON",
-			"PRAGMA synchronous=NORMAL", // safe with WAL; faster than FULL
-		} {
-			if _, err := db.Exec(pragma); err != nil {
-				return nil, fmt.Errorf("sqlite pragma (%s): %w", pragma, err)
-			}
-		}
 
 		slog.Info("sqlite database opened",
 			"max_conns", sqliteMaxConns,
@@ -713,6 +697,33 @@ func (s *Store) ph() string {
 		return "$1"
 	}
 	return "?"
+}
+
+// sqliteMaxConns is the SQLite connection pool size.
+const sqliteMaxConns = 4
+
+// sqlitePragmas are applied to every new connection. busy_timeout,
+// foreign_keys and synchronous are per-connection settings in SQLite, so
+// running them once with db.Exec would configure only one pooled connection.
+var sqlitePragmas = []string{
+	"journal_mode(WAL)",
+	"busy_timeout(5000)", // ms; retries writes instead of SQLITE_BUSY
+	"foreign_keys(ON)",
+	"synchronous(NORMAL)", // safe with WAL; faster than FULL
+}
+
+// sqliteDSN appends the connection pragmas to a SQLite path as _pragma query
+// parameters, which modernc.org/sqlite runs on each connection it opens.
+func sqliteDSN(path string) string {
+	q := url.Values{}
+	for _, p := range sqlitePragmas {
+		q.Add("_pragma", p)
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + q.Encode()
 }
 
 func detectDriver(u string) (driver, dsn string) {

@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -136,5 +138,44 @@ func TestMigrate_PreExistingDuplicates(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("expected 1 row after dedup sweep, got %d", count)
+	}
+}
+
+// TestOpen_PragmasOnEveryConnection holds every pooled connection open at once
+// and checks the per-connection pragmas on each, guarding against them being
+// applied to only the first connection.
+func TestOpen_PragmasOnEveryConnection(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	ctx := context.Background()
+	for i := 0; i < sqliteMaxConns; i++ {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		var busy, fk, sync int
+		var journal string
+		if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
+			t.Fatal(err)
+		}
+		if busy != 5000 || fk != 1 || sync != 1 || journal != "wal" {
+			t.Errorf("conn %d: busy_timeout=%d foreign_keys=%d synchronous=%d journal_mode=%s; want 5000 1 1 wal",
+				i, busy, fk, sync, journal)
+		}
 	}
 }

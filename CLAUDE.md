@@ -140,7 +140,7 @@ Three layers:
 ### Database
 
 - SQLite path detection: bare filename → SQLite, `postgres://` prefix → PostgreSQL
-- SQLite is single-writer (`SetMaxOpenConns(1)`) with WAL mode
+- SQLite runs in WAL mode with a pool of 4 connections (one writer at a time); per-connection pragmas (`busy_timeout`, `foreign_keys`, `synchronous`) are set through the DSN so every pooled connection gets them
 - Migrations are idempotent (`CREATE TABLE IF NOT EXISTS`, `INSERT OR IGNORE`)
 - Follows are stored with full AP actor URLs as both `follower_id` and `followed_id`
 

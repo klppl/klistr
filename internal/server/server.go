@@ -28,6 +28,7 @@ import (
 	"github.com/klppl/klistr/internal/cache"
 	"github.com/klppl/klistr/internal/config"
 	"github.com/klppl/klistr/internal/db"
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 const (
@@ -846,7 +847,7 @@ func (s *Server) handleNIP05(w http.ResponseWriter, r *http.Request) {
 // the Poller when it first bridges the author's profile) and returns the
 // derived Nostr pubkey.
 func (s *Server) resolveBskyHandle(handle string) (string, bool) {
-	did, ok := s.store.GetKV("bsky_did_" + handle)
+	did, ok := s.store.GetKV(kvkeys.BskyDID(handle))
 	if !ok || did == "" {
 		return "", false
 	}

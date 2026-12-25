@@ -12,20 +12,8 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/klppl/klistr/internal/bridge"
+	"github.com/klppl/klistr/internal/kvkeys"
 )
-
-// kvLastSeenKey stores the indexedAt timestamp of the most-recently processed
-// notification. Used to skip already-handled notifications on subsequent polls
-// (the API cursor is for backwards pagination, not forward polling).
-const kvLastSeenKey = "bsky_last_seen_at"
-
-// kvLastPollKey stores the RFC3339 timestamp of the most-recent successful
-// ListNotifications API call, regardless of whether any notifications were new.
-const kvLastPollKey = "bsky_last_poll_at"
-
-// kvTimelineLastSeenKey stores the indexedAt timestamp of the most-recently
-// processed timeline post, used to skip already-handled items on next poll.
-const kvTimelineLastSeenKey = "bsky_timeline_last_seen_at"
 
 // Publisher is the subset of nostr.Publisher used by the Poller.
 type Publisher interface {
@@ -129,7 +117,7 @@ const maxPollPages = 10
 // It paginates until all new notifications since lastSeen are collected,
 // so no items are dropped when more than 50 arrive between polls.
 func (p *Poller) pollNotifications(ctx context.Context) {
-	lastSeen, _ := p.Store.GetKV(kvLastSeenKey)
+	lastSeen, _ := p.Store.GetKV(kvkeys.BskyLastSeenAt)
 
 	// Collect all new notifications across pages (API returns newest-first).
 	var allNew []Notification
@@ -142,7 +130,7 @@ func (p *Poller) pollNotifications(ctx context.Context) {
 		}
 		if page == 0 {
 			// Record a successful poll on the first page, regardless of results.
-			_ = p.Store.SetKV(kvLastPollKey, time.Now().UTC().Format(time.RFC3339))
+			_ = p.Store.SetKV(kvkeys.BskyLastPollAt, time.Now().UTC().Format(time.RFC3339))
 		}
 		if len(resp.Notifications) == 0 {
 			break
@@ -200,7 +188,7 @@ func (p *Poller) pollNotifications(ctx context.Context) {
 	}
 
 	if lastGood != "" {
-		if err := p.Store.SetKV(kvLastSeenKey, lastGood); err != nil {
+		if err := p.Store.SetKV(kvkeys.BskyLastSeenAt, lastGood); err != nil {
 			slog.Warn("bsky poller: failed to save last-seen timestamp", "error", err)
 		}
 	}
@@ -210,7 +198,7 @@ func (p *Poller) pollNotifications(ctx context.Context) {
 // to Nostr kind-1 events, mirroring how Fediverse follows work via AP inbox.
 // It paginates until all new posts since lastSeen are collected.
 func (p *Poller) pollTimeline(ctx context.Context) {
-	lastSeen, _ := p.Store.GetKV(kvTimelineLastSeenKey)
+	lastSeen, _ := p.Store.GetKV(kvkeys.BskyTimelineLastSeenAt)
 
 	var allNew []TimelineFeedPost
 	cursor := ""
@@ -263,7 +251,7 @@ func (p *Poller) pollTimeline(ctx context.Context) {
 	}
 
 	if newest != "" {
-		_ = p.Store.SetKV(kvTimelineLastSeenKey, newest)
+		_ = p.Store.SetKV(kvkeys.BskyTimelineLastSeenAt, newest)
 	}
 }
 
@@ -521,7 +509,7 @@ func (p *Poller) handleNotification(ctx context.Context, n *Notification) bool {
 				slog.Warn("bsky poller: failed to store follower", "did", n.Author.DID, "error", err)
 			}
 			if n.Author.Handle != "" {
-				if err := p.Store.SetKV("bsky_follower_handle_"+n.Author.DID, n.Author.Handle); err != nil {
+				if err := p.Store.SetKV(kvkeys.BskyFollowerHandle(n.Author.DID), n.Author.Handle); err != nil {
 					slog.Warn("bsky poller: failed to store follower handle", "did", n.Author.DID, "error", err)
 				}
 			}
@@ -689,7 +677,7 @@ func (p *Poller) publishAuthorProfile(ctx context.Context, did, handle, displayN
 
 	// Store handle → DID mapping so the NIP-05 endpoint can resolve it without
 	// making an outbound API call.
-	if err := p.Store.SetKV("bsky_did_"+handle, did); err != nil {
+	if err := p.Store.SetKV(kvkeys.BskyDID(handle), did); err != nil {
 		slog.Debug("bsky poller: failed to store handle→DID mapping", "handle", handle, "error", err)
 	}
 

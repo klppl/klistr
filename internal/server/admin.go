@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
@@ -147,7 +149,7 @@ func (s *Server) handleAdminFollowers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// One query for all handles instead of one per follower.
-	handles, err := s.store.GetKVPrefix("bsky_follower_handle_")
+	handles, err := s.store.GetKVPrefix(kvkeys.BskyFollowerHandlePrefix)
 	if err != nil {
 		slog.Warn("admin bsky follower handles query failed", "error", err)
 	}
@@ -155,7 +157,7 @@ func (s *Server) handleAdminFollowers(w http.ResponseWriter, r *http.Request) {
 	bskyItems := make([]followerEntry, 0, len(bskyFollowerIDs))
 	for _, id := range bskyFollowerIDs {
 		did := strings.TrimPrefix(id, "bsky:")
-		handle := handles["bsky_follower_handle_"+did]
+		handle := handles[kvkeys.BskyFollowerHandle(did)]
 		if handle == "" {
 			handle = did
 		}

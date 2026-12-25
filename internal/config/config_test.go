@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 // validCfg returns a Config that passes Validate() unmodified — tests then
@@ -105,5 +107,51 @@ func TestValidate_CollectsAllErrors(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("missing %s in: %s", want, msg)
 		}
+	}
+}
+
+func TestApplyStoredSettings(t *testing.T) {
+	stored := map[string]string{
+		kvkeys.SettingDisplayName:     "Stored Name",
+		kvkeys.SettingSummary:         "", // deliberately cleared in the admin UI
+		kvkeys.SettingShowSourceLink:  "true",
+		kvkeys.SettingExternalBaseURL: "", // empty: keep the env value
+		kvkeys.SettingZapSplit:        "0.25",
+	}
+	get := func(key string) (string, bool) { v, ok := stored[key]; return v, ok }
+
+	cfg := &Config{
+		NostrDisplayName: "Env Name",
+		NostrSummary:     "Env bio",
+		NostrPicture:     "https://env.example/pic.png",
+		ExternalBaseURL:  "https://njump.me",
+		ZapSplit:         0.1,
+	}
+	if autoAccept := cfg.ApplyStoredSettings(get); !autoAccept {
+		t.Error("auto-accept follows should default to true when never saved")
+	}
+
+	if cfg.NostrDisplayName != "Stored Name" {
+		t.Errorf("display name = %q", cfg.NostrDisplayName)
+	}
+	if cfg.NostrSummary != "" {
+		t.Errorf("a stored empty summary should clear the env value; got %q", cfg.NostrSummary)
+	}
+	if cfg.NostrPicture != "https://env.example/pic.png" {
+		t.Errorf("picture with no stored value changed to %q", cfg.NostrPicture)
+	}
+	if !cfg.ShowSourceLink {
+		t.Error("show source link should be true")
+	}
+	if cfg.ExternalBaseURL != "https://njump.me" {
+		t.Errorf("external base URL = %q, want env value kept", cfg.ExternalBaseURL)
+	}
+	if cfg.ZapSplit != 0.25 {
+		t.Errorf("zap split = %v", cfg.ZapSplit)
+	}
+
+	stored[kvkeys.SettingAutoAcceptFollows] = "false"
+	if cfg.ApplyStoredSettings(get) {
+		t.Error("stored auto-accept=false was ignored")
 	}
 }

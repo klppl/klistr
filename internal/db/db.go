@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/klppl/klistr/internal/cache"
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 // objectCacheSize bounds the in-memory object-ID caches. ~50k entries is
@@ -671,10 +672,10 @@ func (s *Store) Stats(followedID string) (StoreStats, error) {
 	}
 
 	// ── KV lookups: timestamps and resync metadata ─────────────────────────────
-	st.BskyLastSeen, _ = s.GetKV("bsky_last_seen_at")
-	st.BskyLastPoll, _ = s.GetKV("bsky_last_poll_at")
-	st.LastResyncAt, _ = s.GetKV("last_resync_at")
-	st.LastResyncCount, _ = s.GetKV("last_resync_count")
+	st.BskyLastSeen, _ = s.GetKV(kvkeys.BskyLastSeenAt)
+	st.BskyLastPoll, _ = s.GetKV(kvkeys.BskyLastPollAt)
+	st.LastResyncAt, _ = s.GetKV(kvkeys.LastResyncAt)
+	st.LastResyncCount, _ = s.GetKV(kvkeys.LastResyncCount)
 	return st, nil
 }
 

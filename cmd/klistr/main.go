@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -32,6 +31,7 @@ import (
 	"github.com/klppl/klistr/internal/bsky"
 	"github.com/klppl/klistr/internal/config"
 	"github.com/klppl/klistr/internal/db"
+	"github.com/klppl/klistr/internal/kvkeys"
 	nostrpkg "github.com/klppl/klistr/internal/nostr"
 	"github.com/klppl/klistr/internal/outbox"
 	"github.com/klppl/klistr/internal/server"
@@ -94,7 +94,7 @@ func (a *relayManagerAdapter) TestRelay(ctx context.Context, url string) error {
 
 func (a *relayManagerAdapter) persist() {
 	relays := a.publisher.Relays()
-	if err := a.store.SetKV("nostr_relays", strings.Join(relays, ",")); err != nil {
+	if err := a.store.SetKV(kvkeys.NostrRelays, strings.Join(relays, ",")); err != nil {
 		slog.Warn("failed to persist relay list", "error", err)
 	}
 }
@@ -217,7 +217,7 @@ func main() {
 	// Re-validate each entry — an old/manually-edited DB row mustn't smuggle in
 	// an insecure ws:// URL (or any other scheme) without going through the
 	// admin handler's validation.
-	if saved, ok := store.GetKV("nostr_relays"); ok && saved != "" {
+	if saved, ok := store.GetKV(kvkeys.NostrRelays); ok && saved != "" {
 		var overrides []string
 		for _, candidate := range strings.Split(saved, ",") {
 			candidate = strings.TrimSpace(candidate)
@@ -239,36 +239,7 @@ func main() {
 	// ─── Settings KV overrides ────────────────────────────────────────────────
 	// Settings changed via /web admin UI are persisted in the KV table.
 	// On startup, load them to override env-var values.
-	if v, ok := store.GetKV("setting_show_source_link"); ok && v != "" {
-		cfg.ShowSourceLink = v == "true"
-	}
-	autoAcceptFollowsVal := true // default: auto-accept
-	if v, ok := store.GetKV("setting_auto_accept_follows"); ok && v != "" {
-		autoAcceptFollowsVal = v == "true"
-	}
-	if v, ok := store.GetKV("setting_display_name"); ok {
-		cfg.NostrDisplayName = v
-	}
-	if v, ok := store.GetKV("setting_summary"); ok {
-		cfg.NostrSummary = v
-	}
-	if v, ok := store.GetKV("setting_picture"); ok {
-		cfg.NostrPicture = v
-	}
-	if v, ok := store.GetKV("setting_banner"); ok {
-		cfg.NostrBanner = v
-	}
-	if v, ok := store.GetKV("setting_external_base_url"); ok && v != "" {
-		cfg.ExternalBaseURL = v
-	}
-	if v, ok := store.GetKV("setting_zap_pubkey"); ok {
-		cfg.ZapPubkey = v
-	}
-	if v, ok := store.GetKV("setting_zap_split"); ok && v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			cfg.ZapSplit = f
-		}
-	}
+	autoAcceptFollowsVal := cfg.ApplyStoredSettings(store.GetKV)
 
 	// ─── Outbox Queue ────────────────────────────────────────────────────────
 	outboxQueue := outbox.NewQueue(store.DB(), store.Driver())

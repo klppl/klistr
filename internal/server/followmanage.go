@@ -12,6 +12,7 @@ import (
 	"github.com/klppl/klistr/internal/ap"
 	"github.com/klppl/klistr/internal/bridge"
 	"github.com/klppl/klistr/internal/bsky"
+	"github.com/klppl/klistr/internal/kvkeys"
 	gonostr "github.com/nbd-wtf/go-nostr"
 )
 
@@ -59,7 +60,7 @@ func (s *Server) handleGetFollowing(w http.ResponseWriter, r *http.Request) {
 		// bskyID is stored as "bsky:<did>"
 		did := strings.TrimPrefix(bskyID, "bsky:")
 		// Look up stored handle for display.
-		handle, _ := s.store.GetKV("bsky_follow_handle_" + did)
+		handle, _ := s.store.GetKV(kvkeys.BskyFollowHandle(did))
 		bskyItems = append(bskyItems, bskyFollowItem{
 			Handle: handle,
 			DID:    did,
@@ -239,8 +240,8 @@ func (s *Server) bskyFollowCore(ctx context.Context, handle, localActorURL strin
 		return nil, "", err
 	}
 
-	_ = s.store.SetKV("bsky_follow_"+did, rkey)
-	_ = s.store.SetKV("bsky_follow_handle_"+did, resolvedHandle)
+	_ = s.store.SetKV(kvkeys.BskyFollow(did), rkey)
+	_ = s.store.SetKV(kvkeys.BskyFollowHandle(did), resolvedHandle)
 
 	pubkey, err := s.actorResolver.PublicKey(did)
 	if err != nil {
@@ -295,7 +296,7 @@ func (s *Server) removeBskyFollow(ctx context.Context, handleOrDID, localActorUR
 	}
 
 	// Look up the stored rkey.
-	rkey, ok := s.store.GetKV("bsky_follow_" + did)
+	rkey, ok := s.store.GetKV(kvkeys.BskyFollow(did))
 	if !ok || rkey == "" {
 		slog.Warn("remove bsky follow: no rkey stored for did", "did", did)
 		// Fall through — still remove from DB and kind-3.

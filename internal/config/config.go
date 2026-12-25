@@ -13,6 +13,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
 
+	"github.com/klppl/klistr/internal/kvkeys"
 	nostrpkg "github.com/klppl/klistr/internal/nostr"
 )
 
@@ -296,4 +297,44 @@ func parseInt(s string, fallback int) int {
 		return fallback
 	}
 	return i
+}
+
+// ApplyStoredSettings overrides the environment-derived values with settings
+// saved from the /web admin UI, so they survive restarts and container
+// recreation. get reads one key from the kv table (db.Store.GetKV).
+//
+// It returns the auto-accept-follows setting, which lives outside Config as a
+// shared atomic flag; it defaults to true when never saved.
+func (c *Config) ApplyStoredSettings(get func(key string) (string, bool)) (autoAcceptFollows bool) {
+	// Profile fields: a stored empty string is a deliberate "cleared" value.
+	for key, field := range map[string]*string{
+		kvkeys.SettingDisplayName: &c.NostrDisplayName,
+		kvkeys.SettingSummary:     &c.NostrSummary,
+		kvkeys.SettingPicture:     &c.NostrPicture,
+		kvkeys.SettingBanner:      &c.NostrBanner,
+		kvkeys.SettingZapPubkey:   &c.ZapPubkey,
+	} {
+		if v, ok := get(key); ok {
+			*field = v
+		}
+	}
+
+	// For the rest an empty stored value means "not set": keep the env value.
+	if v, ok := get(kvkeys.SettingShowSourceLink); ok && v != "" {
+		c.ShowSourceLink = v == "true"
+	}
+	if v, ok := get(kvkeys.SettingExternalBaseURL); ok && v != "" {
+		c.ExternalBaseURL = v
+	}
+	if v, ok := get(kvkeys.SettingZapSplit); ok && v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.ZapSplit = f
+		}
+	}
+
+	autoAcceptFollows = true
+	if v, ok := get(kvkeys.SettingAutoAcceptFollows); ok && v != "" {
+		autoAcceptFollows = v == "true"
+	}
+	return autoAcceptFollows
 }

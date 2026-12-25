@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
+
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 // AccountResyncStore is the DB interface used by AccountResyncer.
@@ -119,8 +121,8 @@ func (r *AccountResyncer) resyncAll(ctx context.Context) {
 
 	if len(apURLs) == 0 {
 		slog.Debug("resync: no AP actors to sync")
-		_ = r.Store.SetKV("last_resync_at", time.Now().UTC().Format(time.RFC3339))
-		_ = r.Store.SetKV("last_resync_count", "0/0")
+		_ = r.Store.SetKV(kvkeys.LastResyncAt, time.Now().UTC().Format(time.RFC3339))
+		_ = r.Store.SetKV(kvkeys.LastResyncCount, "0/0")
 		return
 	}
 
@@ -153,8 +155,8 @@ func (r *AccountResyncer) resyncAll(ctx context.Context) {
 	total := ok + failed
 	slog.Info("resync: complete", "ok", ok, "failed", failed, "total", total)
 
-	_ = r.Store.SetKV("last_resync_at", time.Now().UTC().Format(time.RFC3339))
-	_ = r.Store.SetKV("last_resync_count", fmt.Sprintf("%d/%d", ok, total))
+	_ = r.Store.SetKV(kvkeys.LastResyncAt, time.Now().UTC().Format(time.RFC3339))
+	_ = r.Store.SetKV(kvkeys.LastResyncCount, fmt.Sprintf("%d/%d", ok, total))
 }
 
 // resyncOne re-fetches a single AP actor and publishes an updated kind-0.

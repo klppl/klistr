@@ -7,6 +7,7 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/klppl/klistr/internal/ap"
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 // FollowStore is the subset of db.Store used by the kind-3 handler.
@@ -243,7 +244,7 @@ func (h *Handler) handleKind10000(ctx context.Context, event *nostr.Event) {
 
 	// 2. Load previous mutes from KV.
 	previousMutes := make(map[string]struct{})
-	if val, ok := h.MuteStore.GetKV("muted_pubkeys"); ok && val != "" {
+	if val, ok := h.MuteStore.GetKV(kvkeys.MutedPubkeys); ok && val != "" {
 		for _, pk := range strings.Split(val, ",") {
 			if pk != "" {
 				previousMutes[pk] = struct{}{}
@@ -273,7 +274,7 @@ func (h *Handler) handleKind10000(ctx context.Context, event *nostr.Event) {
 	for pk := range currentMutes {
 		pks = append(pks, pk)
 	}
-	if err := h.MuteStore.SetKV("muted_pubkeys", strings.Join(pks, ",")); err != nil {
+	if err := h.MuteStore.SetKV(kvkeys.MutedPubkeys, strings.Join(pks, ",")); err != nil {
 		slog.Warn("mute: failed to persist mute list", "error", err)
 	}
 

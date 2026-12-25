@@ -9,19 +9,8 @@ import (
 	"strings"
 
 	gonostr "github.com/nbd-wtf/go-nostr"
-)
 
-// KV keys used to persist admin settings across restarts.
-const (
-	kvShowSourceLink    = "setting_show_source_link"
-	kvAutoAcceptFollows = "setting_auto_accept_follows"
-	kvDisplayName       = "setting_display_name"
-	kvSummary           = "setting_summary"
-	kvPicture           = "setting_picture"
-	kvBanner            = "setting_banner"
-	kvExternalBaseURL   = "setting_external_base_url"
-	kvZapPubkey         = "setting_zap_pubkey"
-	kvZapSplit          = "setting_zap_split"
+	"github.com/klppl/klistr/internal/kvkeys"
 )
 
 type settingsResponse struct {
@@ -93,7 +82,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.ShowSourceLink != nil {
 		v := *req.ShowSourceLink
-		persist("show_source_link", kvShowSourceLink, strconv.FormatBool(v), func() {
+		persist("show_source_link", kvkeys.SettingShowSourceLink, strconv.FormatBool(v), func() {
 			s.showSourceLink.Store(v)
 			s.cfg.ShowSourceLink = v
 		})
@@ -101,14 +90,14 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.AutoAcceptFollows != nil {
 		v := *req.AutoAcceptFollows
-		persist("auto_accept_follows", kvAutoAcceptFollows, strconv.FormatBool(v), func() {
+		persist("auto_accept_follows", kvkeys.SettingAutoAcceptFollows, strconv.FormatBool(v), func() {
 			s.autoAcceptFollows.Store(v)
 		})
 	}
 
 	if req.DisplayName != nil {
 		v := *req.DisplayName
-		persist("display_name", kvDisplayName, v, func() {
+		persist("display_name", kvkeys.SettingDisplayName, v, func() {
 			s.cfg.NostrDisplayName = v
 			profilePersisted = true
 		})
@@ -116,7 +105,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.Summary != nil {
 		v := *req.Summary
-		persist("summary", kvSummary, v, func() {
+		persist("summary", kvkeys.SettingSummary, v, func() {
 			s.cfg.NostrSummary = v
 			profilePersisted = true
 		})
@@ -124,7 +113,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.Picture != nil {
 		v := *req.Picture
-		persist("picture", kvPicture, v, func() {
+		persist("picture", kvkeys.SettingPicture, v, func() {
 			s.cfg.NostrPicture = v
 			profilePersisted = true
 		})
@@ -132,7 +121,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.Banner != nil {
 		v := *req.Banner
-		persist("banner", kvBanner, v, func() {
+		persist("banner", kvkeys.SettingBanner, v, func() {
 			s.cfg.NostrBanner = v
 			profilePersisted = true
 		})
@@ -140,21 +129,21 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if req.ExternalBaseURL != nil {
 		v := *req.ExternalBaseURL
-		persist("external_base_url", kvExternalBaseURL, v, func() {
+		persist("external_base_url", kvkeys.SettingExternalBaseURL, v, func() {
 			s.cfg.ExternalBaseURL = v
 		})
 	}
 
 	if req.ZapPubkey != nil {
 		v := *req.ZapPubkey
-		persist("zap_pubkey", kvZapPubkey, v, func() {
+		persist("zap_pubkey", kvkeys.SettingZapPubkey, v, func() {
 			s.cfg.ZapPubkey = v
 		})
 	}
 
 	if req.ZapSplit != nil {
 		v := *req.ZapSplit
-		persist("zap_split", kvZapSplit, strconv.FormatFloat(v, 'f', -1, 64), func() {
+		persist("zap_split", kvkeys.SettingZapSplit, strconv.FormatFloat(v, 'f', -1, 64), func() {
 			s.cfg.ZapSplit = v
 		})
 	}

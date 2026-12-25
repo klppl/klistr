@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -40,29 +39,18 @@ type importResult struct {
 //
 // POST /web/api/import-bsky-following
 // Body: {"handles":["alice.bsky.social","did:plc:xxx"]}
-func (s *Server) handleImportBskyFollowing(w http.ResponseWriter, r *http.Request) {
-	if s.bskyClient == nil {
-		http.Error(w, "Bluesky bridge not configured", http.StatusServiceUnavailable)
-		return
-	}
-	if s.followPublisher == nil {
-		http.Error(w, "import not available (follow publisher not configured)", http.StatusServiceUnavailable)
-		return
-	}
+// normalizeHandle trims whitespace and a leading @ from a user-entered handle.
+func normalizeHandle(h string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(h), "@"))
+}
 
-	var req struct {
-		Handles []string `json:"handles"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-
-	// Normalize: strip leading @, trim whitespace, deduplicate, skip blanks.
+// importHandles normalizes and deduplicates the handles of an import request.
+// It writes a 400 and returns false when none remain or there are too many.
+func importHandles(w http.ResponseWriter, raw []string) ([]string, bool) {
 	seen := make(map[string]bool)
 	var handles []string
-	for _, h := range req.Handles {
-		h = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(h), "@"))
+	for _, h := range raw {
+		h = normalizeHandle(h)
 		if h == "" || seen[h] {
 			continue
 		}
@@ -70,15 +58,39 @@ func (s *Server) handleImportBskyFollowing(w http.ResponseWriter, r *http.Reques
 		handles = append(handles, h)
 	}
 	if len(handles) == 0 {
-		http.Error(w, "no handles provided", http.StatusBadRequest)
-		return
+		writeError(w, http.StatusBadRequest, "no handles provided")
+		return nil, false
 	}
 	if len(handles) > 100 {
-		http.Error(w, "max 100 handles per import", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "max 100 handles per import")
+		return nil, false
+	}
+	return handles, true
+}
+
+func (s *Server) handleImportBskyFollowing(w http.ResponseWriter, r *http.Request) {
+	if s.bskyClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "Bluesky bridge not configured")
+		return
+	}
+	if s.followPublisher == nil {
+		writeError(w, http.StatusServiceUnavailable, "import not available (follow publisher not configured)")
 		return
 	}
 
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	var req struct {
+		Handles []string `json:"handles"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+
+	handles, ok := importHandles(w, req.Handles)
+	if !ok {
+		return
+	}
+
+	localActorURL := s.localActorURL()
 
 	// ── Step 1: Resolve and follow concurrently ───────────────────────────────
 	type bskyOut struct {
@@ -177,35 +189,19 @@ func (s *Server) resolveBskyFollowHandle(ctx context.Context, handle, localActor
 // Body: {"handles":["alice@mastodon.social","bob@hachyderm.io"]}
 func (s *Server) handleImportFollowing(w http.ResponseWriter, r *http.Request) {
 	if s.followPublisher == nil {
-		http.Error(w, "import not available (follow publisher not configured)", http.StatusServiceUnavailable)
+		writeError(w, http.StatusServiceUnavailable, "import not available (follow publisher not configured)")
 		return
 	}
 
 	var req struct {
 		Handles []string `json:"handles"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	// Normalize: strip leading @, trim whitespace, deduplicate, skip blanks.
-	seen := make(map[string]bool)
-	var handles []string
-	for _, h := range req.Handles {
-		h = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(h), "@"))
-		if h == "" || seen[h] {
-			continue
-		}
-		seen[h] = true
-		handles = append(handles, h)
-	}
-	if len(handles) == 0 {
-		http.Error(w, "no handles provided", http.StatusBadRequest)
-		return
-	}
-	if len(handles) > 100 {
-		http.Error(w, "max 100 handles per import", http.StatusBadRequest)
+	handles, ok := importHandles(w, req.Handles)
+	if !ok {
 		return
 	}
 
@@ -311,7 +307,7 @@ func (s *Server) mergeAndPublishKind3(ctx context.Context, addPubkeys, removePub
 		allPubkeys[pk] = struct{}{}
 	}
 
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 
 	// Include AP-bridged follows from DB.
 	if apFollows, err := s.store.GetAPFollowing(localActorURL); err == nil {

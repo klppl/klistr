@@ -83,11 +83,11 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	stats, err := s.store.Stats(localActorURL)
 	if err != nil {
 		slog.Error("admin stats query failed", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	jsonResponse(w, map[string]interface{}{
@@ -124,19 +124,19 @@ type followerEntry struct {
 }
 
 func (s *Server) handleAdminFollowers(w http.ResponseWriter, r *http.Request) {
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 
 	apFollowers, err := s.store.GetAPFollowers(localActorURL)
 	if err != nil {
 		slog.Error("admin ap followers query failed", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 
 	bskyFollowerIDs, err := s.store.GetBskyFollowers(localActorURL)
 	if err != nil {
 		slog.Error("admin bsky followers query failed", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 
@@ -1493,7 +1493,9 @@ async function saveSettings() {
       setTimeout(() => { msg.textContent = ''; msg.style.color = ''; }, 3000);
     } else {
       const text = await r.text();
-      msg.textContent = 'Error: ' + text;
+      let detail = text;
+      try { detail = JSON.parse(text).error || text; } catch(_) {}
+      msg.textContent = 'Error: ' + detail;
       msg.style.color = 'var(--red)';
     }
   } catch(e) {

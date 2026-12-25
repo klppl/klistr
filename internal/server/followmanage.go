@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -41,7 +40,7 @@ type bskyFollowItem struct {
 //
 // GET /web/api/following
 func (s *Server) handleGetFollowing(w http.ResponseWriter, r *http.Request) {
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 
 	// Fediverse follows.
 	apFollows, _ := s.store.GetAPFollowing(localActorURL)
@@ -73,13 +72,35 @@ func (s *Server) handleGetFollowing(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
-// handleAddFollow processes a follow request for a single handle on either bridge.
+// handleAddFollow processes a follow request.
 //
 // POST /web/api/follow
-// Body: {"handle":"alice@mastodon.social","bridge":"fediverse"} or {"handle":"user.bsky.social","bridge":"bsky"}
+// Body: {"handle":"alice@mastodon.social","bridge":"fediverse"} or
+//
+//	{"handle":"user.bsky.social","bridge":"bsky"}
 func (s *Server) handleAddFollow(w http.ResponseWriter, r *http.Request) {
+	s.handleFollowChange(w, r, true)
+}
+
+// handleRemoveFollow processes an unfollow request.
+//
+// POST /web/api/unfollow
+// Body: same shape as /web/api/follow.
+func (s *Server) handleRemoveFollow(w http.ResponseWriter, r *http.Request) {
+	s.handleFollowChange(w, r, false)
+}
+
+// handleFollowChange is the shared body of the follow and unfollow endpoints.
+func (s *Server) handleFollowChange(w http.ResponseWriter, r *http.Request, add bool) {
+	verb, auditAction, pendingMsg := "remove", "follow_removed",
+		"Unfollow committed locally, but kind-3 distribution to relays failed. Use Re-publish kind-3 to retry."
+	if add {
+		verb, auditAction, pendingMsg = "add", "follow_added",
+			"Follow committed locally, but kind-3 distribution to relays failed. Use Re-publish kind-3 to retry."
+	}
+
 	if s.followPublisher == nil {
-		jsonResponse(w, map[string]string{"error": "follow publisher not configured"}, http.StatusServiceUnavailable)
+		writeError(w, http.StatusServiceUnavailable, "follow publisher not configured")
 		return
 	}
 
@@ -87,122 +108,56 @@ func (s *Server) handleAddFollow(w http.ResponseWriter, r *http.Request) {
 		Handle string `json:"handle"`
 		Bridge string `json:"bridge"` // "fediverse" | "bsky"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonResponse(w, map[string]string{"error": "invalid JSON body"}, http.StatusBadRequest)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
-	req.Handle = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Handle), "@"))
+	req.Handle = normalizeHandle(req.Handle)
 	if req.Handle == "" {
-		jsonResponse(w, map[string]string{"error": "handle required"}, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "handle required")
 		return
 	}
 
 	ctx := r.Context()
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 
 	var kind3Published bool
+	var err error
 	switch req.Bridge {
 	case "fediverse":
-		pub, err := s.addFediverseFollow(ctx, req.Handle, localActorURL)
-		if err != nil {
-			slog.Warn("add fediverse follow failed", "handle", req.Handle, "error", err)
-			jsonResponse(w, map[string]string{"error": err.Error()}, http.StatusBadRequest)
-			return
+		if add {
+			kind3Published, err = s.addFediverseFollow(ctx, req.Handle, localActorURL)
+		} else {
+			// removeFediverseFollow's design relies on kind-3 echo via handleKind3
+			// to send the AP Undo Follow — if kind-3 publish fails, nothing happened,
+			// so it is reported as a real error rather than kind_3_pending.
+			err = s.removeFediverseFollow(ctx, req.Handle, localActorURL)
+			kind3Published = err == nil
 		}
-		kind3Published = pub
-
 	case "bsky":
 		if s.bskyClient == nil {
-			jsonResponse(w, map[string]string{"error": "Bluesky not configured"}, http.StatusServiceUnavailable)
+			writeError(w, http.StatusServiceUnavailable, "Bluesky not configured")
 			return
 		}
-		pub, err := s.addBskyFollow(ctx, req.Handle, localActorURL)
-		if err != nil {
-			slog.Warn("add bluesky follow failed", "handle", req.Handle, "error", err)
-			jsonResponse(w, map[string]string{"error": err.Error()}, http.StatusBadRequest)
-			return
+		if add {
+			kind3Published, err = s.addBskyFollow(ctx, req.Handle, localActorURL)
+		} else {
+			kind3Published, err = s.removeBskyFollow(ctx, req.Handle, localActorURL)
 		}
-		kind3Published = pub
-
 	default:
-		jsonResponse(w, map[string]string{"error": "bridge must be 'fediverse' or 'bsky'"}, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bridge must be 'fediverse' or 'bsky'")
+		return
+	}
+	if err != nil {
+		slog.Warn(verb+" follow failed", "bridge", req.Bridge, "handle", req.Handle, "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	s.auditLog("follow_added", "bridge="+req.Bridge+" handle="+req.Handle)
+	s.auditLog(auditAction, "bridge="+req.Bridge+" handle="+req.Handle)
 	resp := map[string]interface{}{"status": "ok"}
 	if !kind3Published {
 		resp["kind_3_pending"] = true
-		resp["message"] = "Follow committed locally, but kind-3 distribution to relays failed. Use Re-publish kind-3 to retry."
-	}
-	jsonResponse(w, resp, http.StatusOK)
-}
-
-// handleRemoveFollow processes an unfollow request.
-//
-// POST /web/api/unfollow
-// Body: {"handle":"alice@mastodon.social","bridge":"fediverse"} or
-//
-//	{"handle":"user.bsky.social","bridge":"bsky"}
-func (s *Server) handleRemoveFollow(w http.ResponseWriter, r *http.Request) {
-	if s.followPublisher == nil {
-		jsonResponse(w, map[string]string{"error": "follow publisher not configured"}, http.StatusServiceUnavailable)
-		return
-	}
-
-	var req struct {
-		Handle string `json:"handle"`
-		Bridge string `json:"bridge"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonResponse(w, map[string]string{"error": "invalid JSON body"}, http.StatusBadRequest)
-		return
-	}
-	req.Handle = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Handle), "@"))
-	if req.Handle == "" {
-		jsonResponse(w, map[string]string{"error": "handle required"}, http.StatusBadRequest)
-		return
-	}
-
-	ctx := r.Context()
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
-
-	var kind3Published bool
-	switch req.Bridge {
-	case "fediverse":
-		// removeFediverseFollow's design relies on kind-3 echo via handleKind3
-		// to send the AP Undo Follow — if kind-3 publish fails, nothing happened,
-		// so propagate as a real error rather than kind_3_pending.
-		if err := s.removeFediverseFollow(ctx, req.Handle, localActorURL); err != nil {
-			slog.Warn("remove fediverse follow failed", "handle", req.Handle, "error", err)
-			jsonResponse(w, map[string]string{"error": err.Error()}, http.StatusBadRequest)
-			return
-		}
-		kind3Published = true
-
-	case "bsky":
-		if s.bskyClient == nil {
-			jsonResponse(w, map[string]string{"error": "Bluesky not configured"}, http.StatusServiceUnavailable)
-			return
-		}
-		pub, err := s.removeBskyFollow(ctx, req.Handle, localActorURL)
-		if err != nil {
-			slog.Warn("remove bluesky follow failed", "handle", req.Handle, "error", err)
-			jsonResponse(w, map[string]string{"error": err.Error()}, http.StatusBadRequest)
-			return
-		}
-		kind3Published = pub
-
-	default:
-		jsonResponse(w, map[string]string{"error": "bridge must be 'fediverse' or 'bsky'"}, http.StatusBadRequest)
-		return
-	}
-
-	s.auditLog("follow_removed", "bridge="+req.Bridge+" handle="+req.Handle)
-	resp := map[string]interface{}{"status": "ok"}
-	if !kind3Published {
-		resp["kind_3_pending"] = true
-		resp["message"] = "Unfollow committed locally, but kind-3 distribution to relays failed. Use Re-publish kind-3 to retry."
+		resp["message"] = pendingMsg
 	}
 	jsonResponse(w, resp, http.StatusOK)
 }
@@ -418,7 +373,7 @@ func (s *Server) handleResyncFollowProfiles(w http.ResponseWriter, r *http.Reque
 	// and relay publishes are not cut short when the HTTP response is written.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 
 	var bskySynced, bskyErrors int
 
@@ -497,11 +452,11 @@ func apURLToHandle(actorURL string) string {
 // POST /web/api/refollow-all
 func (s *Server) handleRefollowAll(w http.ResponseWriter, r *http.Request) {
 	// We don't need a request context because we immediately detach to a background goroutine.
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	apFollows, err := s.store.GetAPFollowing(localActorURL)
 	if err != nil {
 		slog.Error("refollow-all: failed to read follows", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 
@@ -511,7 +466,7 @@ func (s *Server) handleRefollowAll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.apHandler == nil || s.apHandler.Federator == nil {
-		http.Error(w, "federator not configured", http.StatusServiceUnavailable)
+		writeError(w, http.StatusServiceUnavailable, "federator not configured")
 		return
 	}
 
@@ -542,11 +497,11 @@ func (s *Server) handleRefollowAll(w http.ResponseWriter, r *http.Request) {
 //
 // POST /web/api/wipe-follows
 func (s *Server) handleWipeFollows(w http.ResponseWriter, r *http.Request) {
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	apFollows, err := s.store.GetAPFollowing(localActorURL)
 	if err != nil {
 		slog.Error("wipe-follows: failed to read follows", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 
@@ -577,7 +532,7 @@ func (s *Server) handleWipeFollows(w http.ResponseWriter, r *http.Request) {
 	// follows to undo and no Undo Follow activities go out.
 	if _, _, err := s.mergeAndPublishKind3(ctx, nil, apKeysToRemove); err != nil {
 		slog.Error("wipe-follows: failed to publish kind-3", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 

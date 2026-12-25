@@ -449,7 +449,7 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 		"@context":     ap.DefaultContext,
 		"id":           s.cfg.BaseURL("/objects/" + id),
 		"type":         "Note",
-		"attributedTo": s.cfg.BaseURL("/users/" + s.cfg.NostrUsername),
+		"attributedTo": s.localActorURL(),
 		"content":      "",
 	}
 	// Note objects are immutable once created (edits go through Update activities
@@ -467,7 +467,7 @@ func (s *Server) handleFollowers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only AP followers (http URLs) belong in the ActivityPub followers collection.
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	followers, err := s.store.GetAPFollowers(localActorURL)
 	if err != nil {
 		slog.Error("get followers", "error", err)
@@ -491,7 +491,7 @@ func (s *Server) handleFollowing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	following, err := s.store.GetFollowing(localActorURL)
 	if err != nil {
 		following = []string{}
@@ -516,7 +516,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	localActorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	localActorURL := s.localActorURL()
 	outboxURL := localActorURL + "/outbox"
 
 	// Local objects have ap_id starting with our objects URL prefix.
@@ -762,7 +762,7 @@ func (s *Server) handleWebFinger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	actorURL := s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
+	actorURL := s.localActorURL()
 
 	resp := ap.WebFingerResponse{
 		Subject: resource,
@@ -1035,7 +1035,7 @@ func (s *Server) auditLog(action, detail string) {
 func (s *Server) handleGetAuditLog(w http.ResponseWriter, r *http.Request) {
 	entries, err := s.store.GetAuditLog(200)
 	if err != nil {
-		http.Error(w, "failed to read audit log", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to read audit log")
 		return
 	}
 	if entries == nil {
@@ -1060,6 +1060,26 @@ func jsonResponse(w http.ResponseWriter, v interface{}, status int) {
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		slog.Error("failed to encode JSON response", "error", err)
 	}
+}
+
+// writeError sends the error shape every /web/api handler uses: {"error": msg}.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	jsonResponse(w, map[string]string{"error": msg}, status)
+}
+
+// decodeJSON decodes the request body into v. On failure it writes a 400 and
+// returns false, so handlers can simply return.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+// localActorURL returns the AP actor URL of the bridged local user.
+func (s *Server) localActorURL() string {
+	return s.cfg.BaseURL("/users/" + s.cfg.NostrUsername)
 }
 
 func cacheHeaders(w http.ResponseWriter, maxAge int) {

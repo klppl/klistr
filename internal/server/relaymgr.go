@@ -44,21 +44,31 @@ func (s *Server) handleGetRelays(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, statuses, http.StatusOK)
 }
 
-func (s *Server) handleAddRelay(w http.ResponseWriter, r *http.Request) {
+// relayURLFromBody reads {"url": "..."} from the request body for the relay
+// management endpoints. It writes the error response and returns false when
+// the relay manager is unavailable or the URL is missing.
+func (s *Server) relayURLFromBody(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if s.relayManager == nil {
-		http.Error(w, "relay manager not available", http.StatusServiceUnavailable)
-		return
+		writeError(w, http.StatusServiceUnavailable, "relay manager not available")
+		return "", false
 	}
 	var req struct {
 		URL string `json:"url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "invalid request: url required", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request: url required")
+		return "", false
+	}
+	return strings.TrimSpace(req.URL), true
+}
+
+func (s *Server) handleAddRelay(w http.ResponseWriter, r *http.Request) {
+	url, ok := s.relayURLFromBody(w, r)
+	if !ok {
 		return
 	}
-	url := strings.TrimSpace(req.URL)
 	if !nostrpkg.IsValidRelayURL(url) {
-		http.Error(w, "invalid relay URL: must be wss:// (ws:// allowed only for localhost)", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid relay URL: must be wss:// (ws:// allowed only for localhost)")
 		return
 	}
 	added := s.relayManager.AddRelay(url)
@@ -74,18 +84,10 @@ func (s *Server) handleAddRelay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveRelay(w http.ResponseWriter, r *http.Request) {
-	if s.relayManager == nil {
-		http.Error(w, "relay manager not available", http.StatusServiceUnavailable)
+	url, ok := s.relayURLFromBody(w, r)
+	if !ok {
 		return
 	}
-	var req struct {
-		URL string `json:"url"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "invalid request: url required", http.StatusBadRequest)
-		return
-	}
-	url := strings.TrimSpace(req.URL)
 	removed := s.relayManager.RemoveRelay(url)
 	if removed {
 		slog.Info("relay removed via admin", "relay", url)
@@ -99,18 +101,10 @@ func (s *Server) handleRemoveRelay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestRelay(w http.ResponseWriter, r *http.Request) {
-	if s.relayManager == nil {
-		http.Error(w, "relay manager not available", http.StatusServiceUnavailable)
+	url, ok := s.relayURLFromBody(w, r)
+	if !ok {
 		return
 	}
-	var req struct {
-		URL string `json:"url"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "invalid request: url required", http.StatusBadRequest)
-		return
-	}
-	url := strings.TrimSpace(req.URL)
 	start := time.Now()
 	err := s.relayManager.TestRelay(r.Context(), url)
 	latencyMs := time.Since(start).Milliseconds()
@@ -131,18 +125,10 @@ func (s *Server) handleTestRelay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetRelayCircuit(w http.ResponseWriter, r *http.Request) {
-	if s.relayManager == nil {
-		http.Error(w, "relay manager not available", http.StatusServiceUnavailable)
+	url, ok := s.relayURLFromBody(w, r)
+	if !ok {
 		return
 	}
-	var req struct {
-		URL string `json:"url"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "invalid request: url required", http.StatusBadRequest)
-		return
-	}
-	url := strings.TrimSpace(req.URL)
 	retried, err := s.relayManager.ResetCircuitWithRetry(url)
 	if err != nil {
 		slog.Warn("relay circuit reset: failed to retry dead letters", "relay", url, "error", err)

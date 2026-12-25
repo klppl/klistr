@@ -58,7 +58,7 @@ func TestNostrNoteToFeedPost(t *testing.T) {
 				Tags:      nostr.Tags{},
 			}
 
-			post, err := NostrNoteToFeedPost(event, "https://njump.me", nil)
+			post, err := NostrNoteToFeedPost(event, "https://njump.me")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

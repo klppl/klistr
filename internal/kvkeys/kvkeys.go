@@ -33,6 +33,11 @@ const (
 	LastResyncAt    = "last_resync_at"
 	LastResyncCount = "last_resync_count"
 
+	// NostrLastSeenAt is the created_at (unix seconds) of the newest event of
+	// the local user received from the relays. The subscription resumes just
+	// past it after a restart.
+	NostrLastSeenAt = "nostr_last_seen_at"
+
 	// BskyLastSeenAt is the indexedAt of the newest processed notification;
 	// notifications at or before it are skipped.
 	BskyLastSeenAt = "bsky_last_seen_at"

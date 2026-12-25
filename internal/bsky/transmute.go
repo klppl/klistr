@@ -29,8 +29,9 @@ var (
 )
 
 // NostrNoteToFeedPost converts a Nostr kind-1 event to a Bluesky FeedPost.
-// getATURI resolves a Nostr event ID to an AT URI for threading (may be nil).
-func NostrNoteToFeedPost(event *nostr.Event, externalBaseURL string, getATURI func(nostrID string) (string, bool)) (*FeedPost, error) {
+// Reply threading is not resolved here: it needs the parent's CID from the
+// network, so the Poster fills in post.Reply (see replyParentID).
+func NostrNoteToFeedPost(event *nostr.Event, externalBaseURL string) (*FeedPost, error) {
 	text := event.Content
 
 	// Truncate to 300 graphemes, appending an njump link if truncated.
@@ -57,76 +58,39 @@ func NostrNoteToFeedPost(event *nostr.Event, externalBaseURL string, getATURI fu
 	// Build facets for URLs, hashtags, and nostr:npub mentions.
 	post.Facets = buildFacets(text, nil)
 
-	// Resolve reply threading via e-tags.
-	if getATURI != nil {
-		post.Reply = buildReply(event, getATURI)
-	}
-
 	return post, nil
 }
 
-// buildReply constructs a Reply struct from e-tags if this note is a reply.
-// Bluesky requires both root and parent refs.
-func buildReply(event *nostr.Event, getATURI func(string) (string, bool)) *Reply {
-	// Collect e-tags with their markers.
-	type eTag struct {
-		id     string
-		marker string
-	}
-	var eTags []eTag
+// replyParentID returns the ID of the Nostr event a note directly replies to,
+// or "" when the note is not a reply. NIP-10: the "reply"-marked e-tag, else
+// the "root"-marked one (a direct reply to the thread root); with the
+// deprecated positional style, the last e-tag. "mention" e-tags are ignored.
+func replyParentID(event *nostr.Event) string {
+	var rootID, replyID, lastUnmarked string
 	for _, tag := range event.Tags {
-		if len(tag) >= 2 && tag[0] == "e" {
-			marker := ""
-			if len(tag) >= 4 {
-				marker = tag[3]
-			}
-			eTags = append(eTags, eTag{id: tag[1], marker: marker})
+		if len(tag) < 2 || tag[0] != "e" {
+			continue
 		}
-	}
-	if len(eTags) == 0 {
-		return nil
-	}
-
-	// Find root and reply markers (NIP-10 convention).
-	var rootID, replyID string
-	for _, t := range eTags {
-		switch t.marker {
+		marker := ""
+		if len(tag) >= 4 {
+			marker = tag[3]
+		}
+		switch marker {
 		case "root":
-			rootID = t.id
+			rootID = tag[1]
 		case "reply":
-			replyID = t.id
+			replyID = tag[1]
+		case "":
+			lastUnmarked = tag[1]
 		}
 	}
-	// Deprecated positional tagging: first = root, last = reply.
-	if rootID == "" && replyID == "" {
-		if len(eTags) == 1 {
-			rootID = eTags[0].id
-			replyID = eTags[0].id
-		} else {
-			rootID = eTags[0].id
-			replyID = eTags[len(eTags)-1].id
-		}
-	}
-	if rootID == "" {
-		rootID = replyID
-	}
-	if replyID == "" {
-		replyID = rootID
-	}
-	if rootID == "" {
-		return nil
-	}
-
-	rootURI, rootOK := getATURI(rootID)
-	parentURI, parentOK := getATURI(replyID)
-	if !rootOK || !parentOK {
-		// Can't build a valid reply ref without AT URIs.
-		return nil
-	}
-
-	return &Reply{
-		Root:   Ref{URI: rootURI},
-		Parent: Ref{URI: parentURI},
+	switch {
+	case replyID != "":
+		return replyID
+	case rootID != "":
+		return rootID
+	default:
+		return lastUnmarked
 	}
 }
 
@@ -226,43 +190,28 @@ func graphemeCount(s string) int {
 
 // ─── Bluesky → Nostr ─────────────────────────────────────────────────────────
 
-// NotificationToNostrEvent converts a Bluesky notification to a Nostr event.
-// Returns nil for notification types that don't map to Nostr events (e.g. "follow").
-// The returned event is unsigned; call SignAsUser before publishing.
-func NotificationToNostrEvent(n *Notification, localPubKey string) (*nostr.Event, error) {
-	proxyTag := nostr.Tag{"proxy", n.URI, "atproto"}
-
+// NotificationToNostrEvent converts a Bluesky like or repost notification to
+// an unsigned Nostr kind-7 or kind-6 event. targetID is the Nostr ID of the
+// note that was liked or reposted and targetPubkey its author (p-tagged so
+// clients show the reaction in the author's notifications; may be empty).
+// Returns nil for other notification reasons.
+func NotificationToNostrEvent(n *Notification, targetID, targetPubkey string) *nostr.Event {
+	var event *nostr.Event
 	switch n.Reason {
 	case "like":
-		// Bluesky like → Nostr kind-7 "+" reaction.
-		// We point the e-tag at the URI (used as a reference; nostr ID lookup is done by caller).
-		event := &nostr.Event{
-			Kind:      7,
-			Content:   "+",
-			CreatedAt: nostr.Now(),
-			Tags:      nostr.Tags{{"e", n.URI}, proxyTag},
-			PubKey:    localPubKey,
-		}
-		return event, nil
-
+		event = &nostr.Event{Kind: 7, Content: "+"}
 	case "repost":
-		// Bluesky repost → Nostr kind-6.
-		event := &nostr.Event{
-			Kind:      6,
-			Content:   "",
-			CreatedAt: nostr.Now(),
-			Tags:      nostr.Tags{{"e", n.URI, "", "mention"}, proxyTag},
-			PubKey:    localPubKey,
-		}
-		return event, nil
-
-	case "follow":
-		// Handled via DM notification in poller; no Nostr event created here.
-		return nil, nil
-
+		event = &nostr.Event{Kind: 6}
 	default:
-		return nil, nil
+		return nil
 	}
+	event.CreatedAt = nostr.Now()
+	event.Tags = nostr.Tags{{"e", targetID}}
+	if targetPubkey != "" {
+		event.Tags = append(event.Tags, nostr.Tag{"p", targetPubkey})
+	}
+	event.Tags = append(event.Tags, nostr.Tag{"proxy", n.URI, "atproto"})
+	return event
 }
 
 // atURIToHTTPS converts an AT URI (at://did/collection/rkey) to a bsky.app URL.

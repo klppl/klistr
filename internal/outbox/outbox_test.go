@@ -494,3 +494,23 @@ func TestClaimConcurrentNoDoubleClaim(t *testing.T) {
 		}
 	}
 }
+
+// Timestamps are compared as strings in SQL, so they must all have the same
+// width. A retry time on a whole second used to format without a fraction and
+// then compare as later than every other moment of that second, hiding the row
+// from Claim until the second was over.
+func TestClaimSeesItemDueOnAWholeSecond(t *testing.T) {
+	q := testQueue(t)
+
+	// Stay clear of the second boundary so "now" shares the due time's second.
+	if time.Now().Nanosecond() > 800_000_000 {
+		time.Sleep(250 * time.Millisecond)
+	}
+	due := time.Now().UTC().Truncate(time.Second)
+	if _, err := q.Enqueue(Item{DestType: "ap", DestURL: "https://a/inbox", Payload: "{}", NextRetryAt: due}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := q.Claim("ap"); err != nil || !ok {
+		t.Fatalf("item due at %s was not claimable: ok=%v err=%v", due.Format(time.RFC3339Nano), ok, err)
+	}
+}

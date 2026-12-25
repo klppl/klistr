@@ -527,33 +527,7 @@ func (p *Poller) handleNotification(ctx context.Context, n *Notification) bool {
 		return true
 
 	case "like", "repost":
-		// Skip if this notification's URI belongs to content we bridged (loop guard).
-		if _, isBridged := p.Store.GetNostrIDForObject(n.URI); isBridged {
-			slog.Debug("bsky poller: skipping notification for bridged content", "uri", n.URI)
-			return true
-		}
-
-		event, err := NotificationToNostrEvent(n, p.LocalPubKey)
-		if err != nil {
-			// Transmute errors are permanent (malformed payload). Advance past.
-			slog.Warn("bsky poller: transmute failed", "reason", n.Reason, "error", err)
-			return true
-		}
-		if event == nil {
-			return true
-		}
-
-		if err := p.Signer.SignAsUser(event); err != nil {
-			slog.Warn("bsky poller: sign event failed", "error", err)
-			return false
-		}
-
-		if err := p.Publisher.Publish(ctx, event); err != nil {
-			slog.Warn("bsky poller: publish event failed", "error", err)
-			return false
-		}
-		slog.Info("bsky poller: published nostr event", "reason", n.Reason, "kind", event.Kind)
-		return true
+		return p.bridgeReaction(ctx, n)
 
 	case "reply":
 		// Try to thread the reply into the existing Nostr conversation.
@@ -574,6 +548,39 @@ func (p *Poller) handleNotification(ctx context.Context, n *Notification) bool {
 		// Unknown reason type; ignore (don't block the cursor).
 		return true
 	}
+}
+
+// bridgeReaction publishes a Bluesky like or repost of one of our bridged
+// posts as a Nostr kind-7 or kind-6 event from the Bluesky user (signed with
+// the derived key for their DID), pointing at the Nostr note. Returns false
+// only on transient sign/publish failures.
+func (p *Poller) bridgeReaction(ctx context.Context, n *Notification) bool {
+	// Already bridged (the cursor is inclusive of retries).
+	if _, done := p.Store.GetNostrIDForObject(n.URI); done {
+		return true
+	}
+	targetID, ok := p.Store.GetNostrIDForObject(n.ReasonSubject)
+	if !ok {
+		// The liked post was written on Bluesky directly, so it has no Nostr
+		// counterpart to react to.
+		slog.Debug("bsky poller: reaction target not bridged, skipping",
+			"reason", n.Reason, "subject", n.ReasonSubject)
+		return true
+	}
+
+	event := NotificationToNostrEvent(n, targetID, p.pubkeyForDID(didFromATURI(n.ReasonSubject)))
+	if event == nil {
+		return true
+	}
+
+	p.publishBskyAuthorProfile(ctx, n)
+
+	if err := p.signAndPublish(ctx, event, n.Author.DID, n.URI); err != nil {
+		slog.Warn("bsky poller: failed to bridge reaction", "reason", n.Reason, "error", err)
+		return false
+	}
+	slog.Info("bsky poller: published nostr event", "reason", n.Reason, "kind", event.Kind)
+	return true
 }
 
 // bridgeReply attempts to publish the Bluesky reply as a threaded Nostr kind-1

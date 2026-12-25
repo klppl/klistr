@@ -197,3 +197,70 @@ func TestPublisher_SkipsDisabledRelayEnqueue(t *testing.T) {
 		t.Error("expected live relay to still be enqueued")
 	}
 }
+
+type memKV map[string]string
+
+func (m memKV) GetKV(key string) (string, bool) { v, ok := m[key]; return v, ok }
+func (m memKV) SetKV(key, value string) error   { m[key] = value; return nil }
+
+func newCursorPool(kv memKV) *RelayPool {
+	rp := NewRelayPool([]string{"wss://relay1.com"}, nil, "pubkey12345678", nil)
+	if kv != nil {
+		rp.Cursor = kv
+	}
+	return rp
+}
+
+// Events published while the bridge was down must be picked up on the next
+// start: the subscription resumes from the last event it saw, not from "now".
+func TestRelayPoolResumesFromStoredCursor(t *testing.T) {
+	now := nostr.Now()
+	kv := memKV{}
+
+	first := newCursorPool(kv)
+	if got := first.startSince(now); got != now {
+		t.Fatalf("first start: since = %d, want now (%d)", got, now)
+	}
+	seen := now - 600 // an event from ten minutes ago
+	first.markSeen(seen, now)
+
+	// Restart: a new pool with the same store.
+	second := newCursorPool(kv)
+	if got := second.startSince(now); got != seen+1 {
+		t.Errorf("after restart: since = %d, want %d (just past the last seen event)", got, seen+1)
+	}
+}
+
+func TestRelayPoolCursorIsBounded(t *testing.T) {
+	now := nostr.Now()
+	kv := memKV{}
+	rp := newCursorPool(kv)
+
+	// A very old cursor is clamped to the catch-up window.
+	rp.markSeen(now-nostr.Timestamp(30*24*time.Hour/time.Second), now)
+	if got, want := newCursorPool(kv).startSince(now), now-nostr.Timestamp(maxCatchUp/time.Second); got != want {
+		t.Errorf("old cursor: since = %d, want %d", got, want)
+	}
+
+	// A future-dated event must not push the cursor past the present, or
+	// everything published until then would be skipped.
+	rp.markSeen(now+3600, now)
+	if got := newCursorPool(kv).startSince(now); got != now+1 {
+		t.Errorf("future event: since = %d, want %d", got, now+1)
+	}
+
+	// The cursor never moves backwards.
+	rp.markSeen(now-50, now)
+	if got := rp.resumeSince(now - 100); got != now+1 {
+		t.Errorf("resumeSince = %d, want %d", got, now+1)
+	}
+}
+
+// Without anything seen, a reconnect keeps the window it already had instead
+// of jumping to "now" and skipping whatever was published during the gap.
+func TestRelayPoolReconnectKeepsWindow(t *testing.T) {
+	rp := newCursorPool(nil)
+	if got := rp.resumeSince(1000); got != 1000 {
+		t.Errorf("resumeSince = %d, want 1000", got)
+	}
+}

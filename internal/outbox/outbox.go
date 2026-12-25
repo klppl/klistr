@@ -24,6 +24,13 @@ const (
 	PriorityBackground = 2
 )
 
+// tsLayout is the layout of every timestamp written to the outbox table. It is
+// RFC 3339 with a fixed nine fractional digits: the columns are TEXT and SQL
+// compares them as strings, which only orders them by time when they all have
+// the same width. time.RFC3339Nano trims trailing zeros, so "…:15Z" would
+// compare as later than "…:15.5Z". Values parse with time.RFC3339Nano.
+const tsLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
 // Item represents a single outbox delivery task.
 type Item struct {
 	ID            int64
@@ -165,8 +172,8 @@ func (q *Queue) Enqueue(item Item) (int64, error) {
 		item.Payload,
 		item.Priority,
 		item.MaxAttempts,
-		item.NextRetryAt.Format(time.RFC3339Nano),
-		item.CreatedAt.Format(time.RFC3339Nano),
+		item.NextRetryAt.Format(tsLayout),
+		item.CreatedAt.Format(tsLayout),
 		item.SourceEventID,
 	)
 	if err != nil {
@@ -189,7 +196,7 @@ func (q *Queue) Enqueue(item Item) (int64, error) {
 // do we issue the claiming UPDATE, which selects, marks and returns the row in
 // one statement.
 func (q *Queue) Claim(destType string) (Item, bool, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(tsLayout)
 
 	const candidate = `SELECT id FROM outbox
 		WHERE status = 'pending' AND dest_type = ? AND next_retry_at <= ?
@@ -230,7 +237,7 @@ func (q *Queue) Claim(destType string) (Item, bool, error) {
 
 // Complete marks an item as done.
 func (q *Queue) Complete(id int64) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(tsLayout)
 	query := q.rebind(`UPDATE outbox SET status = 'done', completed_at = ? WHERE id = ?`)
 	_, err := q.db.Exec(query, now, id)
 	return err
@@ -248,9 +255,9 @@ func (q *Queue) Fail(id int64, errMsg string) error {
 	for attempts := 1; attempts < last; attempts++ {
 		fmt.Fprintf(&retryCase, " WHEN attempts + 1 = %d THEN ?", attempts)
 		// +1 because the backoff schedule is indexed by the upcoming attempt.
-		args = append(args, now.Add(DefaultBackoff(attempts+1)).Format(time.RFC3339Nano))
+		args = append(args, now.Add(DefaultBackoff(attempts+1)).Format(tsLayout))
 	}
-	args = append(args, now.Add(DefaultBackoff(last+1)).Format(time.RFC3339Nano), id)
+	args = append(args, now.Add(DefaultBackoff(last+1)).Format(tsLayout), id)
 
 	result, err := q.db.Exec(q.rebind(`UPDATE outbox SET
 			status = CASE WHEN attempts + 1 >= max_attempts THEN 'dead' ELSE 'pending' END,
@@ -265,7 +272,7 @@ func (q *Queue) Fail(id int64, errMsg string) error {
 // Reschedule puts a claimed item back to pending with a specific delay,
 // without incrementing the attempt counter. Used for circuit-open fast-fail.
 func (q *Queue) Reschedule(id int64, delay time.Duration) error {
-	nextRetry := time.Now().UTC().Add(delay).Format(time.RFC3339Nano)
+	nextRetry := time.Now().UTC().Add(delay).Format(tsLayout)
 	query := q.rebind(`UPDATE outbox SET status = 'pending', next_retry_at = ? WHERE id = ?`)
 	_, err := q.db.Exec(query, nextRetry, id)
 	return err
@@ -354,7 +361,7 @@ func (q *Queue) Stats() (QueueStats, error) {
 
 // RetryDead resets a dead-lettered item back to pending with zero attempts.
 func (q *Queue) RetryDead(id int64) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(tsLayout)
 	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE id = ? AND status = 'dead'`)
 	result, err := q.db.Exec(query, now, id)
 	if err != nil {
@@ -370,7 +377,7 @@ func (q *Queue) RetryDead(id int64) error {
 // RetryDeadForDest resets all dead-lettered items for the given destination
 // URL back to pending with zero attempts. Returns the number of items reset.
 func (q *Queue) RetryDeadForDest(destURL string) (int64, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(tsLayout)
 	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE dest_url = ? AND status = 'dead'`)
 	result, err := q.db.Exec(query, now, destURL)
 	if err != nil {
@@ -384,8 +391,8 @@ func (q *Queue) RetryDeadForDest(destURL string) (int64, error) {
 // by crashed workers (process killed between Claim and Complete/Fail/Reschedule);
 // the row would otherwise stay claimed forever. Returns the number of rows reaped.
 func (q *Queue) ReapStale(maxAge time.Duration) (int64, error) {
-	cutoff := time.Now().UTC().Add(-maxAge).Format(time.RFC3339Nano)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	cutoff := time.Now().UTC().Add(-maxAge).Format(tsLayout)
+	now := time.Now().UTC().Format(tsLayout)
 	query := q.rebind(`UPDATE outbox SET status = 'pending', claimed_at = NULL, next_retry_at = ?
 			WHERE status = 'claimed' AND claimed_at IS NOT NULL AND claimed_at < ?`)
 	result, err := q.db.Exec(query, now, cutoff)
@@ -397,8 +404,8 @@ func (q *Queue) ReapStale(maxAge time.Duration) (int64, error) {
 
 // Cleanup removes old completed and dead items. Returns total rows removed.
 func (q *Queue) Cleanup(doneTTL, deadTTL time.Duration) (int64, error) {
-	doneCutoff := time.Now().UTC().Add(-doneTTL).Format(time.RFC3339Nano)
-	deadCutoff := time.Now().UTC().Add(-deadTTL).Format(time.RFC3339Nano)
+	doneCutoff := time.Now().UTC().Add(-doneTTL).Format(tsLayout)
+	deadCutoff := time.Now().UTC().Add(-deadTTL).Format(tsLayout)
 
 	var total int64
 
@@ -442,6 +449,6 @@ func (q *Queue) DeadLetters() ([]Item, error) {
 
 // forceRetryNow is a test helper that sets next_retry_at to the past.
 func (q *Queue) forceRetryNow(id int64) {
-	past := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339Nano)
+	past := time.Now().UTC().Add(-1 * time.Hour).Format(tsLayout)
 	q.db.Exec(`UPDATE outbox SET next_retry_at = ? WHERE id = ?`, past, id)
 }

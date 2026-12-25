@@ -243,6 +243,30 @@ func (c *Client) GetPostThread(ctx context.Context, uri string) (*GetPostThreadR
 	return &resp, nil
 }
 
+// ErrPostNotFound is returned by GetPost when the post does not exist (it was
+// deleted, or its author is blocked or gone).
+var ErrPostNotFound = errors.New("bsky: post not found")
+
+// GetPost fetches a single post view (URI, CID, author, record) via
+// app.bsky.feed.getPosts. The CID is what a reply, like, repost or quote needs
+// to reference the post: Bluesky rejects a reference that has only the URI.
+func (c *Client) GetPost(ctx context.Context, uri string) (*TimelinePost, error) {
+	params := url.Values{}
+	params.Set("uris", uri)
+	var resp struct {
+		Posts []TimelinePost `json:"posts"`
+	}
+	if err := c.authedGet(ctx, "app.bsky.feed.getPosts", params, &resp); err != nil {
+		return nil, fmt.Errorf("bsky getPosts: %w", err)
+	}
+	for i := range resp.Posts {
+		if resp.Posts[i].URI == uri {
+			return &resp.Posts[i], nil
+		}
+	}
+	return nil, ErrPostNotFound
+}
+
 // GetProfile fetches a profile via app.bsky.actor.getProfile.
 func (c *Client) GetProfile(ctx context.Context, actor string) (*Profile, error) {
 	params := url.Values{}

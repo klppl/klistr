@@ -1,12 +1,15 @@
 package ap
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -19,6 +22,9 @@ type TransmuteContext struct {
 	LocalActorURL    string // full URL of the local AP actor, e.g. "https://domain.com/users/alice"
 	PublicKeyPem     string
 	GetAPIDForObject func(nostrID string) (string, bool)
+	// GetActorForKey maps the derived Nostr pubkey of a bridged account back
+	// to its actor (an AP actor URL, or a DID for Bluesky accounts). Optional.
+	GetActorForKey func(pubkey string) (string, bool)
 }
 
 // baseURL constructs an absolute URL from a path.
@@ -34,12 +40,64 @@ func (tc *TransmuteContext) actorURL(_ string) string {
 }
 
 // objectURL returns the AP URL for a Nostr event ID.
+//
+// A bridged Fediverse object maps back to its original AP ID. Anything else is
+// one of our own events and gets a local object URL — including notes that were
+// mirrored to Bluesky, whose stored mapping is an at:// URI that means nothing
+// to an ActivityPub server.
 func (tc *TransmuteContext) objectURL(eventID string) string {
-	if apID, ok := tc.GetAPIDForObject(eventID); ok {
+	if apID, ok := tc.GetAPIDForObject(eventID); ok && IsActorID(apID) {
 		return apID
 	}
 	return tc.baseURL("/objects/" + eventID)
 }
+
+// mentionedActors returns the AP actor URLs of the bridged Fediverse accounts
+// p-tagged by an event, in tag order and without duplicates. Pubkeys that are
+// the author's own, plain Nostr users or Bluesky accounts have no AP actor and
+// are left out.
+func (tc *TransmuteContext) mentionedActors(event *nostr.Event) []string {
+	if tc.GetActorForKey == nil {
+		return nil
+	}
+	var actors []string
+	seen := make(map[string]bool)
+	for _, tag := range event.Tags {
+		if len(tag) < 2 || tag[0] != "p" || tag[1] == event.PubKey {
+			continue
+		}
+		actorURL, ok := tc.GetActorForKey(tag[1])
+		if !ok || !IsActorID(actorURL) || seen[actorURL] {
+			continue
+		}
+		seen[actorURL] = true
+		actors = append(actors, actorURL)
+	}
+	return actors
+}
+
+// mentionName guesses the "@user@host" handle for an actor URL from its last
+// path segment. It is only a label: servers resolve a Mention by its href.
+func mentionName(actorURL string) string {
+	u, err := url.Parse(actorURL)
+	if err != nil || u.Host == "" {
+		return actorURL
+	}
+	name := strings.TrimPrefix(path.Base(u.Path), "@")
+	return "@" + name + "@" + u.Host
+}
+
+// activityID builds an ID for an activity that has no Nostr event behind it
+// (Follow, Accept, Block, …). It must be unique per activity: the outbox keeps
+// one row per (inbox, activity ID), so two activities sharing an ID and bound
+// for the same shared inbox would collapse into one delivery.
+func activityID(actorID, kind, target string) string {
+	sum := sha256.Sum256([]byte(target))
+	// The sequence number separates IDs built within one clock tick.
+	return fmt.Sprintf("%s#%s-%d-%d-%x", actorID, kind, time.Now().UnixNano(), activitySeq.Add(1), sum[:4])
+}
+
+var activitySeq atomic.Uint64
 
 var (
 	tagRefRe   = regexp.MustCompile(`\n{0,2}#\[\d+\]$`)
@@ -159,13 +217,6 @@ func ToNote(event *nostr.Event, tc *TransmuteContext) *Note {
 	// Tags: mentions, hashtags, emojis.
 	for _, tag := range event.Tags {
 		switch {
-		case len(tag) >= 2 && tag[0] == "p":
-			note.Tag = append(note.Tag, Mention{
-				Type: "Mention",
-				Href: tc.actorURL(tag[1]),
-				Name: "@" + tag[1][:8],
-			})
-			note.To = append(note.To, tc.actorURL(tag[1]))
 		case len(tag) >= 2 && tag[0] == "t":
 			note.Tag = append(note.Tag, Hashtag{
 				Type: "Hashtag",
@@ -192,9 +243,21 @@ func ToNote(event *nostr.Event, tc *TransmuteContext) *Note {
 		}
 	}
 
+	// Mention and address the Fediverse accounts this note is aimed at (reply
+	// targets and mentions arrive as p-tags), so their servers receive it even
+	// when they don't follow us.
+	for _, actorURL := range tc.mentionedActors(event) {
+		note.Tag = append(note.Tag, Mention{
+			Type: "Mention",
+			Href: actorURL,
+			Name: mentionName(actorURL),
+		})
+		note.To = append(note.To, actorURL)
+	}
+
 	// Media attachments from imeta tags.
 	for _, tag := range event.Tags {
-		if tag[0] == "imeta" {
+		if len(tag) > 0 && tag[0] == "imeta" {
 			att := parseImeta(tag[1:])
 			if att != nil {
 				note.Attachment = append(note.Attachment, *att)
@@ -219,9 +282,10 @@ func ToAnnounce(event *nostr.Event, tc *TransmuteContext) *Activity {
 		Actor:     tc.actorURL(event.PubKey),
 		Object:    tc.objectURL(quoteID),
 		Published: NostrDate(event.CreatedAt),
-		To:        []string{PublicURI},
-		CC:        []string{tc.actorURL(event.PubKey) + "/followers"},
-		ProxyOf:   []Proxy{toNoteProxy(event)},
+		// The boosted author is addressed so their server hears about it.
+		To:      append([]string{PublicURI}, tc.mentionedActors(event)...),
+		CC:      []string{tc.actorURL(event.PubKey) + "/followers"},
+		ProxyOf: []Proxy{toNoteProxy(event)},
 	}
 }
 
@@ -242,12 +306,8 @@ func ToLike(event *nostr.Event, tc *TransmuteContext) *Activity {
 		ProxyOf: []Proxy{toNoteProxy(event)},
 	}
 
-	// Add p-tag targets.
-	for _, tag := range event.Tags {
-		if len(tag) >= 2 && tag[0] == "p" {
-			act.To = append(act.To, tc.actorURL(tag[1]))
-		}
-	}
+	// Address the author of the liked post so their server receives the Like.
+	act.To = append(act.To, tc.mentionedActors(event)...)
 	return act
 }
 
@@ -264,17 +324,11 @@ func ToEmojiReact(event *nostr.Event, tc *TransmuteContext) map[string]any {
 		"actor":   tc.actorURL(event.PubKey),
 		"object":  tc.objectURL(reactedID),
 		"content": event.Content,
-		"to":      []string{PublicURI},
+		// The author of the post reacted to is addressed so their server
+		// receives the reaction.
+		"to":      append([]string{PublicURI}, tc.mentionedActors(event)...),
 		"cc":      []string{tc.actorURL(event.PubKey) + "/followers"},
 		"proxyOf": []Proxy{toNoteProxy(event)},
-	}
-
-	for _, tag := range event.Tags {
-		if len(tag) >= 2 && tag[0] == "p" {
-			if to, ok := obj["to"].([]string); ok {
-				obj["to"] = append(to, tc.actorURL(tag[1]))
-			}
-		}
 	}
 	return obj
 }
@@ -611,7 +665,7 @@ func BuildUpdate(actor *Actor) map[string]any {
 func BuildFollow(followerID, followedID string) map[string]any {
 	return map[string]any{
 		"@context": DefaultContext,
-		"id":       followerID + "#follow-" + fmt.Sprintf("%d", time.Now().Unix()),
+		"id":       activityID(followerID, "follow", followedID),
 		"type":     "Follow",
 		"actor":    followerID,
 		"object":   followedID,
@@ -623,7 +677,7 @@ func BuildFollow(followerID, followedID string) map[string]any {
 func BuildUndoFollow(followerID, followedID string) map[string]any {
 	return map[string]any{
 		"@context": DefaultContext,
-		"id":       followerID + "#unfollow-" + fmt.Sprintf("%d", time.Now().Unix()),
+		"id":       activityID(followerID, "unfollow", followedID),
 		"type":     "Undo",
 		"actor":    followerID,
 		"object":   BuildFollow(followerID, followedID),
@@ -635,7 +689,7 @@ func BuildUndoFollow(followerID, followedID string) map[string]any {
 func BuildAccept(followActivity map[string]any, localActorID string, followerID string) map[string]any {
 	return map[string]any{
 		"@context": DefaultContext,
-		"id":       localActorID + "#accept-" + fmt.Sprintf("%d", time.Now().Unix()),
+		"id":       activityID(localActorID, "accept", followerID),
 		"type":     "Accept",
 		"actor":    localActorID,
 		"object":   followActivity,
@@ -647,7 +701,7 @@ func BuildAccept(followActivity map[string]any, localActorID string, followerID 
 func BuildReject(followActivity map[string]any, localActorID string, followerID string) map[string]any {
 	return map[string]any{
 		"@context": DefaultContext,
-		"id":       localActorID + "#reject-" + fmt.Sprintf("%d", time.Now().Unix()),
+		"id":       activityID(localActorID, "reject", followerID),
 		"type":     "Reject",
 		"actor":    localActorID,
 		"object":   followActivity,
@@ -657,7 +711,7 @@ func BuildReject(followActivity map[string]any, localActorID string, followerID 
 
 // ToBlock creates an AP Block activity targeting the given actor URL.
 func ToBlock(actorURL string, tc *TransmuteContext) map[string]any {
-	id := tc.LocalActorURL + "#block-" + url.PathEscape(actorURL)
+	id := activityID(tc.LocalActorURL, "block", actorURL)
 	return map[string]any{
 		"@context": DefaultContext,
 		"id":       id,
@@ -672,7 +726,7 @@ func BuildUndoBlock(actorURL string, tc *TransmuteContext) map[string]any {
 	blockActivity := ToBlock(actorURL, tc)
 	return map[string]any{
 		"@context": DefaultContext,
-		"id":       tc.LocalActorURL + "#undo-block-" + url.PathEscape(actorURL),
+		"id":       activityID(tc.LocalActorURL, "undo-block", actorURL),
 		"type":     "Undo",
 		"actor":    tc.LocalActorURL,
 		"object":   blockActivity,

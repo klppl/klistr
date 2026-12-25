@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,10 @@ type Handler struct {
 	NostrRelay        string
 	ShowSourceLink    *atomic.Bool // append original post URL at the bottom of bridged notes
 	AutoAcceptFollows *atomic.Bool // when false, incoming follows are rejected instead of accepted
+
+	// actorKeysStored holds the actor URLs whose derived-key mapping has been
+	// written to the store by this process (see rememberActorKey).
+	actorKeysStored sync.Map
 }
 
 // HandleActivity processes an incoming ActivityPub activity.
@@ -270,12 +275,14 @@ func (h *Handler) handleAnnounce(ctx context.Context, activity IncomingActivity)
 	// Synchronously fetch the announced object so we can reference its Nostr ID.
 	// Without this, the async goroutine would race against GetNostrIDForObject
 	// and the repost would always be silently dropped.
-	if _, ok := h.Store.GetNostrIDForObject(objectID); !ok {
+	// resolveNostrID (not a bare store lookup) so a boost of one of our own
+	// notes resolves: those are not in the objects table.
+	if _, ok := h.resolveNostrID(objectID); !ok {
 		h.fetchAndCacheObject(ctx, objectID)
 	}
 
 	// Create a Nostr kind-6 repost event.
-	nostrID, ok := h.Store.GetNostrIDForObject(objectID)
+	nostrID, ok := h.resolveNostrID(objectID)
 	if !ok {
 		slog.Debug("announce: cannot resolve Nostr ID for announced object", "object", objectID)
 		return nil
@@ -285,11 +292,13 @@ func (h *Handler) handleAnnounce(ctx context.Context, activity IncomingActivity)
 		Kind:      6,
 		Content:   "",
 		CreatedAt: parseNostrTimestamp(activity.Published),
-		Tags: nostr.Tags{
-			{"e", nostrID, h.NostrRelay},
-			{"proxy", activity.ID, "activitypub"},
-		},
+		Tags:      nostr.Tags{{"e", nostrID, h.NostrRelay}},
 	}
+	// NIP-18: p-tag the reposted author so clients notify them.
+	if pk := h.objectAuthorPubkey(ctx, objectID); pk != "" {
+		event.Tags = append(event.Tags, nostr.Tag{"p", pk})
+	}
+	event.Tags = append(event.Tags, nostr.Tag{"proxy", activity.ID, "activitypub"})
 
 	if err := h.signEvent(event, activity.Actor); err != nil {
 		return fmt.Errorf("sign event: %w", err)
@@ -389,11 +398,13 @@ func (h *Handler) handleReaction(ctx context.Context, activity IncomingActivity,
 
 	// Synchronously fetch the target object if not yet cached so the Nostr ID
 	// lookup succeeds even when the reaction arrives before the target post.
-	if _, ok := h.Store.GetNostrIDForObject(objectID); !ok {
+	// resolveNostrID (not a bare store lookup) so a reaction to one of our own
+	// notes resolves: those are not in the objects table.
+	if _, ok := h.resolveNostrID(objectID); !ok {
 		h.fetchAndCacheObject(ctx, objectID)
 	}
 
-	nostrID, ok := h.Store.GetNostrIDForObject(objectID)
+	nostrID, ok := h.resolveNostrID(objectID)
 	if !ok {
 		slog.Debug(label+": cannot resolve Nostr ID for target object", "object", objectID)
 		return nil
@@ -403,11 +414,13 @@ func (h *Handler) handleReaction(ctx context.Context, activity IncomingActivity,
 		Kind:      7,
 		Content:   content,
 		CreatedAt: nostr.Now(),
-		Tags: nostr.Tags{
-			{"e", nostrID},
-			{"proxy", activity.ID, "activitypub"},
-		},
+		Tags:      nostr.Tags{{"e", nostrID}},
 	}
+	// NIP-25: p-tag the author of the note reacted to so clients notify them.
+	if pk := h.objectAuthorPubkey(ctx, objectID); pk != "" {
+		event.Tags = append(event.Tags, nostr.Tag{"p", pk})
+	}
+	event.Tags = append(event.Tags, nostr.Tag{"proxy", activity.ID, "activitypub"})
 
 	if err := h.signEvent(event, activity.Actor); err != nil {
 		return err
@@ -492,7 +505,51 @@ func (h *Handler) signEvent(event *nostr.Event, actorID string) error {
 	if actorID == h.LocalActorURL {
 		return h.Signer.SignAsUser(event)
 	}
-	return h.Signer.Sign(event, actorID)
+	if err := h.Signer.Sign(event, actorID); err != nil {
+		return err
+	}
+	h.rememberActorKey(actorID)
+	return nil
+}
+
+// rememberActorKey records which AP actor a derived pubkey belongs to. The
+// Nostr→AP direction needs it: when the user replies to or likes a bridged
+// post, the p-tag carries only the derived pubkey, and the activity can be
+// addressed to the right actor only if that pubkey maps back to an actor URL.
+// Written once per actor per process; the store ignores existing rows.
+func (h *Handler) rememberActorKey(actorID string) {
+	if !IsActorID(actorID) {
+		return
+	}
+	if _, done := h.actorKeysStored.LoadOrStore(actorID, struct{}{}); done {
+		return
+	}
+	pubkey, err := h.Signer.PublicKey(actorID)
+	if err == nil {
+		err = h.Store.StoreActorKey(pubkey, actorID)
+	}
+	if err != nil {
+		h.actorKeysStored.Delete(actorID) // try again on the next event
+		slog.Debug("failed to store actor key", "actor", actorID, "error", err)
+	}
+}
+
+// objectAuthorPubkey returns the Nostr pubkey of the author of an AP object:
+// the local user for our own objects, otherwise the derived key of the
+// object's attributedTo actor. Returns "" when the author cannot be found.
+func (h *Handler) objectAuthorPubkey(ctx context.Context, objectID string) string {
+	if IsLocalID(objectID, h.LocalDomain) {
+		return h.Signer.LocalPublicKey()
+	}
+	obj, err := FetchObject(ctx, objectID)
+	if err != nil {
+		return ""
+	}
+	note := mapToNote(obj)
+	if note == nil {
+		return ""
+	}
+	return h.pubkeyForActor(note.AttributedTo)
 }
 
 func (h *Handler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, error) {
@@ -512,7 +569,9 @@ func (h *Handler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, er
 			if href != "" {
 				mentionHrefs[href] = true
 			}
-			if nostrPubkey, err := h.Signer.PublicKey(href); err == nil {
+			// pubkeyForActor maps a mention of the local actor to the user's
+			// real pubkey, not a key derived from the actor URL.
+			if nostrPubkey := h.pubkeyForActor(href); nostrPubkey != "" {
 				mentionPubkeys = append(mentionPubkeys, nostrPubkey)
 			}
 		}

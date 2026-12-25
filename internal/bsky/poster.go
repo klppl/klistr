@@ -3,6 +3,7 @@ package bsky
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -163,6 +164,13 @@ func (p *Poster) resolveAndCreateLikeOrRepost(ctx context.Context, event *nostr.
 	if !ok || !strings.HasPrefix(atURI, "at://") {
 		return nil // target not bridged, not retryable
 	}
+	subject, err := p.strongRef(ctx, atURI)
+	if errors.Is(err, ErrPostNotFound) {
+		return nil // target was deleted, not retryable
+	}
+	if err != nil {
+		return err
+	}
 
 	type baseRecord struct {
 		Type      string `json:"$type"`
@@ -171,7 +179,7 @@ func (p *Poster) resolveAndCreateLikeOrRepost(ctx context.Context, event *nostr.
 	}
 	rec := baseRecord{
 		Type:      recordType,
-		Subject:   Ref{URI: atURI},
+		Subject:   subject,
 		CreatedAt: event.CreatedAt.Time().UTC().Format(time.RFC3339),
 	}
 
@@ -189,15 +197,116 @@ func (p *Poster) resolveAndCreateLikeOrRepost(ctx context.Context, event *nostr.
 	return nil
 }
 
-// postNote creates a Bluesky post from a Nostr kind-1 event.
-func (p *Poster) postNote(ctx context.Context, event *nostr.Event) error {
-	getATURI := func(nostrID string) (string, bool) {
-		return p.Store.GetAPIDForObject(nostrID)
+// selfReplyWait is how long a reply to one of our own notes is held back when
+// its parent is not on Bluesky yet. The notes of a thread are queued by
+// separate goroutines, so a reply can be claimed before its parent; posting it
+// then would detach it from the thread for good.
+const selfReplyWait = 2 * time.Minute
+
+// errParentNotBridged makes the outbox retry a self-reply whose parent has not
+// been posted to Bluesky yet.
+var errParentNotBridged = errors.New("bsky: reply parent not posted yet")
+
+// strongRef resolves an AT URI to the URI+CID pair Bluesky requires wherever a
+// record references a post.
+func (p *Poster) strongRef(ctx context.Context, atURI string) (Ref, error) {
+	post, err := p.Client.GetPost(ctx, atURI)
+	if err != nil {
+		return Ref{}, err
+	}
+	return Ref{URI: post.URI, CID: post.CID}, nil
+}
+
+// isSelfReply reports whether a reply is addressed to nobody but its own
+// author, i.e. it continues the author's own thread.
+func isSelfReply(event *nostr.Event) bool {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "p" && tag[1] != event.PubKey {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveReply builds the reply block for a note. It returns nil when the note
+// is not a reply or its parent is not a Bluesky post (the note is then posted
+// top-level), and an error when the attempt should be retried.
+//
+// The root comes from the Bluesky parent record, not from the Nostr root tag:
+// Bluesky needs the root of its own thread, and the Nostr root may be a note
+// that was never bridged.
+func (p *Poster) resolveReply(ctx context.Context, event *nostr.Event) (*Reply, error) {
+	parentID := replyParentID(event)
+	if parentID == "" {
+		return nil, nil
+	}
+	parentURI, ok := p.Store.GetAPIDForObject(parentID)
+	if !ok {
+		if isSelfReply(event) && time.Since(event.CreatedAt.Time()) < selfReplyWait {
+			return nil, errParentNotBridged
+		}
+		return nil, nil
+	}
+	if !strings.HasPrefix(parentURI, "at://") {
+		return nil, nil // parent lives on the Fediverse, not on Bluesky
 	}
 
-	post, err := NostrNoteToFeedPost(event, p.ExternalBaseURL, getATURI)
+	parent, err := p.Client.GetPost(ctx, parentURI)
+	if errors.Is(err, ErrPostNotFound) {
+		return nil, nil // parent was deleted
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	reply := &Reply{
+		Root:   Ref{URI: parent.URI, CID: parent.CID},
+		Parent: Ref{URI: parent.URI, CID: parent.CID},
+	}
+	if record, ok := parent.Record.(map[string]any); ok {
+		if block, ok := record["reply"].(map[string]any); ok {
+			if root, ok := block["root"].(map[string]any); ok {
+				uri, _ := root["uri"].(string)
+				cid, _ := root["cid"].(string)
+				if uri != "" && cid != "" {
+					reply.Root = Ref{URI: uri, CID: cid}
+				}
+			}
+		}
+	}
+	return reply, nil
+}
+
+// postNote creates a Bluesky post from a Nostr kind-1 event.
+func (p *Poster) postNote(ctx context.Context, event *nostr.Event) error {
+	post, err := NostrNoteToFeedPost(event, p.ExternalBaseURL)
 	if err != nil {
 		return err
+	}
+
+	// Thread the post under its parent. Resolved before any upload so a retry
+	// (parent not posted yet, network error) does not repeat the uploads.
+	if post.Reply, err = p.resolveReply(ctx, event); err != nil {
+		return err
+	}
+
+	// Quote post: resolve the q-tag to the quoted post's URI+CID.
+	var quote *EmbedRef
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "q" {
+			if uri, ok := p.Store.GetAPIDForObject(tag[1]); ok && strings.HasPrefix(uri, "at://") {
+				ref, err := p.strongRef(ctx, uri)
+				switch {
+				case errors.Is(err, ErrPostNotFound):
+					// Quoted post was deleted: post without the embed.
+				case err != nil:
+					return err
+				default:
+					quote = &EmbedRef{URI: ref.URI, CID: ref.CID}
+				}
+			}
+			break
+		}
 	}
 
 	// Outbound images: extract NIP-94 imeta tags, download, upload as blobs.
@@ -206,27 +315,17 @@ func (p *Poster) postNote(ctx context.Context, event *nostr.Event) error {
 		post.Embed = embed
 	}
 
-	// Quote post: detect q-tag and build embed.record (or recordWithMedia).
-	var quoteATURI string
-	for _, tag := range event.Tags {
-		if len(tag) >= 2 && tag[0] == "q" {
-			if uri, ok := getATURI(tag[1]); ok && strings.HasPrefix(uri, "at://") {
-				quoteATURI = uri
-			}
-			break
-		}
-	}
-	if quoteATURI != "" {
+	if quote != nil {
 		if post.Embed != nil && post.Embed.Type == "app.bsky.embed.images" {
 			post.Embed = &Embed{
 				Type:   "app.bsky.embed.recordWithMedia",
-				Record: &EmbedRef{URI: quoteATURI},
+				Record: &Embed{Type: "app.bsky.embed.record", Record: quote},
 				Media:  post.Embed,
 			}
 		} else {
 			post.Embed = &Embed{
 				Type:   "app.bsky.embed.record",
-				Record: &EmbedRef{URI: quoteATURI},
+				Record: quote,
 			}
 		}
 	}

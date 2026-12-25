@@ -54,10 +54,14 @@ type BlobRef struct {
 }
 
 // Embed is the polymorphic embed field on FeedPost.
+//
+// Record is an *EmbedRef for app.bsky.embed.record, and a nested
+// app.bsky.embed.record *Embed for app.bsky.embed.recordWithMedia (whose
+// lexicon wraps the reference in a record embed).
 type Embed struct {
 	Type   string       `json:"$type"`
 	Images []EmbedImage `json:"images,omitempty"`
-	Record *EmbedRef    `json:"record,omitempty"`
+	Record any          `json:"record,omitempty"`
 	Media  *Embed       `json:"media,omitempty"`
 }
 
@@ -77,7 +81,7 @@ type AspectRatio struct {
 // EmbedRef references another record (for quote posts).
 type EmbedRef struct {
 	URI string `json:"uri"`
-	CID string `json:"cid,omitempty"`
+	CID string `json:"cid"`
 }
 
 // SelfLabels for content warnings on Bluesky posts.
@@ -161,13 +165,17 @@ type RepostRecord struct {
 // Notification is a single entry from app.bsky.notification.listNotifications.
 // Reason values: "like" | "repost" | "follow" | "mention" | "reply" | "quote"
 type Notification struct {
-	URI       string      `json:"uri"`
-	CID       string      `json:"cid"`
-	Author    NotifAuthor `json:"author"`
-	Reason    string      `json:"reason"`
-	Record    any         `json:"record"`
-	IsRead    bool        `json:"isRead"`
-	IndexedAt string      `json:"indexedAt"`
+	URI    string      `json:"uri"`
+	CID    string      `json:"cid"`
+	Author NotifAuthor `json:"author"`
+	Reason string      `json:"reason"`
+	// ReasonSubject is the AT URI the notification is about: for a like or
+	// repost, the post that was liked or reposted (URI is the like/repost
+	// record itself).
+	ReasonSubject string `json:"reasonSubject"`
+	Record        any    `json:"record"`
+	IsRead        bool   `json:"isRead"`
+	IndexedAt     string `json:"indexedAt"`
 }
 
 // NotifAuthor holds basic author info for a notification.

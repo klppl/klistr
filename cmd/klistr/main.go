@@ -275,6 +275,7 @@ func main() {
 		GetAPIDForObject: func(nostrID string) (string, bool) {
 			return store.GetAPIDForObject(nostrID)
 		},
+		GetActorForKey: store.GetActorForKey,
 	}
 
 	// ─── AP Federator ─────────────────────────────────────────────────────────
@@ -370,7 +371,7 @@ func main() {
 
 	// ─── Start relay subscription ─────────────────────────────────────────────
 	pool := nostrpkg.NewRelayPool(cfg.NostrRelays, cfg.NostrRelays, cfg.NostrPublicKey, nostrHandler.Handle)
-	go pool.Start(ctx)
+	pool.Cursor = store // resume after a restart instead of skipping what was posted meanwhile
 
 	// Wire relay manager now that pool exists. Shared between nostrHandler (kind-10002
 	// inbound relay list sync) and the HTTP server (admin UI relay management).
@@ -470,6 +471,10 @@ func main() {
 	}
 
 	workerPool.Start(ctx)
+
+	// Subscribe only now that the outbox workers and their deliverers exist:
+	// events replayed from the stored cursor are handled immediately.
+	go pool.Start(ctx)
 
 	// ─── Outbox Cleanup ──────────────────────────────────────────────────────
 	go func() {

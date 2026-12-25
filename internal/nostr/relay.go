@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klppl/klistr/internal/kvkeys"
 	"github.com/nbd-wtf/go-nostr"
 )
 
@@ -229,6 +230,19 @@ func (cb *relayCircuit) status(url string) RelayStatus {
 
 // ─── RelayPool ────────────────────────────────────────────────────────────────
 
+// CursorStore persists the subscription cursor across restarts. db.Store
+// satisfies it.
+type CursorStore interface {
+	GetKV(key string) (string, bool)
+	SetKV(key, value string) error
+}
+
+// maxCatchUp bounds how far back a restarted subscription reaches. Events the
+// user published during a shorter outage are bridged on startup; after a longer
+// one, only the last maxCatchUp is replayed so a long-dead bridge doesn't
+// flood the Fediverse and Bluesky with weeks of old posts.
+const maxCatchUp = 24 * time.Hour
+
 // RelayPool manages read-relay subscriptions for a single Nostr author.
 type RelayPool struct {
 	mu           sync.RWMutex
@@ -237,6 +251,15 @@ type RelayPool struct {
 	handler      EventHandler
 	sem          chan struct{}
 	restartCh    chan struct{} // closed/sent when relay list changes
+
+	// Cursor, when set before Start, persists the created_at of the newest
+	// event seen, so a restart resumes where the last run stopped instead of
+	// skipping everything published in between. Optional.
+	Cursor CursorStore
+
+	// lastSeen is the created_at of the newest event received; zero until the
+	// first one. Only the subscription goroutine touches it.
+	lastSeen nostr.Timestamp
 }
 
 // NewRelayPool creates a relay pool that subscribes to events from authorPubKey.
@@ -296,6 +319,59 @@ func (rp *RelayPool) Relays() []string {
 	return append([]string{}, rp.readRelays...)
 }
 
+// startSince returns the lower bound of the first subscription: just past the
+// stored cursor, but no further back than maxCatchUp; "now" when there is no
+// cursor (first run).
+func (rp *RelayPool) startSince(now nostr.Timestamp) nostr.Timestamp {
+	if rp.Cursor == nil {
+		return now
+	}
+	raw, ok := rp.Cursor.GetKV(kvkeys.NostrLastSeenAt)
+	if !ok {
+		return now
+	}
+	stored, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || stored <= 0 {
+		return now
+	}
+	rp.lastSeen = nostr.Timestamp(stored)
+	since := rp.lastSeen + 1
+	if oldest := now - nostr.Timestamp(maxCatchUp/time.Second); since < oldest {
+		since = oldest
+	}
+	return since
+}
+
+// markSeen advances the cursor to an event's created_at. A timestamp in the
+// future is clamped to now, so a mis-dated event can't make the subscription
+// skip everything published until its date.
+func (rp *RelayPool) markSeen(createdAt, now nostr.Timestamp) {
+	if createdAt > now {
+		createdAt = now
+	}
+	if createdAt <= rp.lastSeen {
+		return
+	}
+	rp.lastSeen = createdAt
+	if rp.Cursor == nil {
+		return
+	}
+	if err := rp.Cursor.SetKV(kvkeys.NostrLastSeenAt, strconv.FormatInt(int64(createdAt), 10)); err != nil {
+		slog.Warn("failed to persist relay cursor", "error", err)
+	}
+}
+
+// resumeSince returns the lower bound for a re-subscription: just past the
+// newest event seen, or the previous bound when nothing has been seen yet.
+// It never jumps to "now": that would skip whatever was published while the
+// subscription was down.
+func (rp *RelayPool) resumeSince(previous nostr.Timestamp) nostr.Timestamp {
+	if rp.lastSeen >= previous {
+		return rp.lastSeen + 1
+	}
+	return previous
+}
+
 // Start begins listening to the relay firehose. Blocks until ctx is cancelled.
 func (rp *RelayPool) Start(ctx context.Context) {
 	rp.mu.RLock()
@@ -308,7 +384,10 @@ func (rp *RelayPool) Start(ctx context.Context) {
 	}
 
 	pool := nostr.NewSimplePool(ctx)
-	since := nostr.Now()
+	since := rp.startSince(nostr.Now())
+	if rp.lastSeen > 0 {
+		slog.Info("resuming relay subscription from stored cursor", "since", since.Time().UTC().Format(time.RFC3339))
+	}
 
 	for {
 		rp.mu.RLock()
@@ -351,20 +430,25 @@ func (rp *RelayPool) Start(ctx context.Context) {
 				continue
 			}
 			event := ev.Event
+			// Wait for a handler slot instead of dropping the event: these are
+			// the user's own posts, and a burst (catch-up after a restart) is
+			// exactly when all slots are busy.
 			select {
 			case rp.sem <- struct{}{}:
-				go func() {
-					defer func() { <-rp.sem }()
-					defer func() {
-						if r := recover(); r != nil {
-							slog.Error("panic in event handler", "panic", r)
-						}
-					}()
-					rp.handler(ctx, event)
-				}()
-			default:
-				slog.Warn("relay event dropped: handler backlog full", "id", event.ID)
+			case <-ctx.Done():
+				subCancel()
+				return
 			}
+			rp.markSeen(event.CreatedAt, nostr.Now())
+			go func() {
+				defer func() { <-rp.sem }()
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("panic in event handler", "panic", r)
+					}
+				}()
+				rp.handler(ctx, event)
+			}()
 		}
 		subCancel()
 
@@ -378,7 +462,7 @@ func (rp *RelayPool) Start(ctx context.Context) {
 		select {
 		case <-immediateRestart:
 			slog.Info("relay list updated, resubscribing", "relays", rp.Relays())
-			since = nostr.Now()
+			since = rp.resumeSince(since)
 			continue
 		default:
 		}
@@ -389,7 +473,7 @@ func (rp *RelayPool) Start(ctx context.Context) {
 			return
 		case <-time.After(5 * time.Second):
 			slog.Info("reconnecting to relay firehose")
-			since = nostr.Now()
+			since = rp.resumeSince(since)
 		}
 	}
 }

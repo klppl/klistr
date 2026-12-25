@@ -1,7 +1,6 @@
 package ap
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -124,31 +123,17 @@ func TestToNote(t *testing.T) {
 		tc := testTC()
 		note := ToNote(event, tc)
 
-		// Should have a Mention in tags. In single-user mode, actorURL always
-		// returns the local actor URL, so the Mention Href is the local actor.
-		found := false
+		// A p-tagged pubkey with no known Fediverse actor is a plain Nostr
+		// user: it must not turn into a Mention (it used to become a mention of
+		// the local actor itself). Resolvable pubkeys are covered by
+		// TestToNoteAddressesMentionedFediverseActor.
 		for _, tag := range note.Tag {
-			data, _ := json.Marshal(tag)
-			var m Mention
-			if err := json.Unmarshal(data, &m); err == nil && m.Type == "Mention" {
-				found = true
-				if m.Href != tc.LocalActorURL {
-					t.Errorf("Mention Href = %q, want %q", m.Href, tc.LocalActorURL)
-				}
-				// Name should be a truncated version of the pubkey.
-				if !strings.HasPrefix(m.Name, "@") {
-					t.Errorf("Mention Name = %q, should start with @", m.Name)
-				}
-				break
+			if m, ok := tag.(Mention); ok {
+				t.Errorf("unexpected Mention %+v for an unknown pubkey", m)
 			}
 		}
-		if !found {
-			t.Error("expected a Mention tag in the note")
-		}
-
-		// p-tag adds the actor URL to To (via actorURL, which is the local actor).
-		if len(note.To) < 2 {
-			t.Fatalf("To should have at least 2 entries (Public + mention), got %d", len(note.To))
+		if len(note.To) != 1 || note.To[0] != PublicURI {
+			t.Errorf("To = %v, want only the public collection", note.To)
 		}
 	})
 }
@@ -261,4 +246,143 @@ func TestToActor(t *testing.T) {
 			t.Error("Image should be nil when no banner")
 		}
 	})
+}
+
+// ─── Addressing and IDs ──────────────────────────────────────────────────────
+
+const (
+	testLocalPubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testBobPubkey   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testNostrPubkey = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	testBobActor    = "https://mastodon.example/users/bob"
+)
+
+// addressingTC knows one bridged Fediverse actor (bob) and one remote object.
+func addressingTC() *TransmuteContext {
+	tc := testTC()
+	tc.GetAPIDForObject = func(nostrID string) (string, bool) {
+		switch nostrID {
+		case "bobnote":
+			return "https://mastodon.example/users/bob/statuses/1", true
+		case "mirrored":
+			// One of our own notes that was mirrored to Bluesky.
+			return "at://did:plc:me/app.bsky.feed.post/abc", true
+		}
+		return "", false
+	}
+	tc.GetActorForKey = func(pubkey string) (string, bool) {
+		if pubkey == testBobPubkey {
+			return testBobActor, true
+		}
+		return "", false
+	}
+	return tc
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A reply to a Fediverse user must be addressed to that user and mention them,
+// or their server never receives it unless they happen to follow us.
+func TestToNoteAddressesMentionedFediverseActor(t *testing.T) {
+	tc := addressingTC()
+	event := &nostr.Event{
+		ID: "reply1", PubKey: testLocalPubkey, Kind: 1, Content: "hi bob",
+		Tags: nostr.Tags{
+			{"e", "bobnote", "", "root"},
+			{"p", testBobPubkey},
+			{"p", testNostrPubkey}, // plain Nostr user: no Fediverse actor
+			{"p", testLocalPubkey},
+		},
+	}
+	note := ToNote(event, tc)
+
+	if !containsString(note.To, testBobActor) {
+		t.Errorf("To = %v, want it to include %s", note.To, testBobActor)
+	}
+	if note.InReplyTo != "https://mastodon.example/users/bob/statuses/1" {
+		t.Errorf("InReplyTo = %q", note.InReplyTo)
+	}
+	var mentions []Mention
+	for _, tag := range note.Tag {
+		if m, ok := tag.(Mention); ok {
+			mentions = append(mentions, m)
+		}
+	}
+	if len(mentions) != 1 || mentions[0].Href != testBobActor {
+		t.Errorf("mentions = %+v, want exactly one for %s", mentions, testBobActor)
+	}
+}
+
+func TestReactionsAndBoostsAddressTheAuthor(t *testing.T) {
+	tc := addressingTC()
+	tags := nostr.Tags{{"e", "bobnote"}, {"p", testBobPubkey}}
+
+	like := ToLike(&nostr.Event{ID: "like1", PubKey: testLocalPubkey, Kind: 7, Content: "+", Tags: tags}, tc)
+	if !containsString(like.To, testBobActor) {
+		t.Errorf("Like To = %v, want it to include %s", like.To, testBobActor)
+	}
+
+	react := ToEmojiReact(&nostr.Event{ID: "react1", PubKey: testLocalPubkey, Kind: 7, Content: "🔥", Tags: tags}, tc)
+	if to, _ := react["to"].([]string); !containsString(to, testBobActor) {
+		t.Errorf("EmojiReact to = %v, want it to include %s", react["to"], testBobActor)
+	}
+
+	boost := ToAnnounce(&nostr.Event{ID: "boost1", PubKey: testLocalPubkey, Kind: 6, Tags: tags}, tc)
+	if !containsString(boost.To, testBobActor) {
+		t.Errorf("Announce To = %v, want it to include %s", boost.To, testBobActor)
+	}
+}
+
+// A note mirrored to Bluesky maps to an at:// URI. That must never leak into
+// ActivityPub: a reply to it has to point at our own object URL, and deleting
+// it has to delete our own object.
+func TestObjectURLIgnoresBlueskyMappings(t *testing.T) {
+	tc := addressingTC()
+	const want = "https://bridge.example.com/objects/mirrored"
+
+	note := ToNote(&nostr.Event{
+		ID: "thread2", PubKey: testLocalPubkey, Kind: 1, Content: "2/2",
+		Tags: nostr.Tags{{"e", "mirrored", "", "root"}},
+	}, tc)
+	if note.InReplyTo != want {
+		t.Errorf("InReplyTo = %q, want %q", note.InReplyTo, want)
+	}
+
+	del := ToDelete(&nostr.Event{
+		ID: "del1", PubKey: testLocalPubkey, Kind: 5, Tags: nostr.Tags{{"e", "mirrored"}},
+	}, tc)
+	if del.Object != want {
+		t.Errorf("Delete object = %v, want %q", del.Object, want)
+	}
+}
+
+// Activities built in the same second must not share an ID: the outbox drops a
+// second activity with the same ID bound for the same (shared) inbox.
+func TestActivityIDsAreUnique(t *testing.T) {
+	local := "https://bridge.example.com/users/alice"
+	a, b := "https://mastodon.example/users/a", "https://mastodon.example/users/b"
+	follow := map[string]any{"id": "x", "type": "Follow"}
+	tc := testTC()
+
+	pairs := map[string][2]map[string]any{
+		"Follow":       {BuildFollow(local, a), BuildFollow(local, b)},
+		"Follow again": {BuildFollow(local, a), BuildFollow(local, a)},
+		"Undo Follow":  {BuildUndoFollow(local, a), BuildUndoFollow(local, b)},
+		"Accept":       {BuildAccept(follow, local, a), BuildAccept(follow, local, b)},
+		"Reject":       {BuildReject(follow, local, a), BuildReject(follow, local, b)},
+		"Block again":  {ToBlock(a, tc), ToBlock(a, tc)},
+		"Undo Block":   {BuildUndoBlock(a, tc), BuildUndoBlock(a, tc)},
+	}
+	for name, pair := range pairs {
+		if pair[0]["id"] == pair[1]["id"] {
+			t.Errorf("%s: both activities have id %v", name, pair[0]["id"])
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/go-fed/httpsig"
+
+	"github.com/klppl/klistr/internal/cache"
 )
 
 // ErrGone is returned when a remote resource responds with HTTP 410 Gone.
@@ -49,9 +52,19 @@ var httpClient = &http.Client{
 
 // objectCacheTTL is a var (not const) so it can be overridden at startup via
 // SetObjectCacheTTL for deployments that want a longer or shorter cache window.
-var (
-	objectCacheTTL           = time.Hour
-	objectCacheSweepInterval = 10 * time.Minute
+var objectCacheTTL = time.Hour
+
+const (
+	// objectCacheSize and wfCacheSize cap the in-memory caches. Entries also
+	// expire after objectCacheTTL; the cap bounds memory in between, e.g. when
+	// a burst of inbound activities references many distinct objects.
+	objectCacheSize = 5000
+	wfCacheSize     = 5000
+
+	// maxObjectBytes and maxWebFingerBytes cap how much of a remote response
+	// is read, so a misbehaving server cannot make us buffer an unbounded body.
+	maxObjectBytes    = 4 << 20
+	maxWebFingerBytes = 1 << 20
 )
 
 // SetObjectCacheTTL overrides the TTL used for both the AP object cache and
@@ -67,56 +80,75 @@ type cacheEntry struct {
 	expires time.Time
 }
 
-// objectCache is a TTL-bounded in-memory cache for fetched AP objects.
-var objectCache sync.Map // url → cacheEntry
+// objectCache is a size- and TTL-bounded in-memory cache for fetched AP objects.
+var objectCache = cache.New[string, cacheEntry](objectCacheSize) // url → cacheEntry
 
 // wfCache caches WebFinger handle → AP actor URL resolutions.
-// Key is the lowercased handle ("alice@mastodon.social"); value is wfCacheEntry.
-// Prevents redundant outbound WebFinger requests during batch follow imports and
-// repeated NIP-05 lookups for the same remote actor.
+// Key is the lowercased handle ("alice@mastodon.social"). Prevents redundant
+// outbound WebFinger requests during batch follow imports and repeated NIP-05
+// lookups for the same remote actor.
 type wfCacheEntry struct {
 	actorURL string
 	expires  time.Time
 }
 
-var wfCache sync.Map // lowercased handle → wfCacheEntry
+var wfCache = cache.New[string, wfCacheEntry](wfCacheSize) // lowercased handle → wfCacheEntry
 
-func init() {
-	// Background sweeper: evicts expired entries from both caches so they don't
-	// grow unbounded over long runtimes with many distinct URLs / handles.
-	go func() {
-		ticker := time.NewTicker(objectCacheSweepInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			now := time.Now()
-			objectCache.Range(func(k, v any) bool {
-				if now.After(v.(cacheEntry).expires) {
-					objectCache.Delete(k)
-				}
-				return true
-			})
-			wfCache.Range(func(k, v any) bool {
-				if now.After(v.(wfCacheEntry).expires) {
-					wfCache.Delete(k)
-				}
-				return true
-			})
-		}
-	}()
+// fetchCall is one in-flight FetchObject request that other callers for the
+// same URL wait on instead of issuing their own.
+type fetchCall struct {
+	done chan struct{}
+	obj  map[string]interface{}
+	err  error
 }
 
+var (
+	fetchMu       sync.Mutex
+	fetchInFlight = map[string]*fetchCall{}
+)
+
 // FetchObject fetches an ActivityPub object from a remote URL.
-// Returns the raw JSON or an error. Results are cached.
+// Returns the raw JSON or an error. Results are cached, and concurrent calls
+// for the same URL share a single HTTP request.
 func FetchObject(ctx context.Context, rawURL string) (map[string]interface{}, error) {
 	// Check cache first (skip if expired).
-	if cached, ok := objectCache.Load(rawURL); ok {
-		entry := cached.(cacheEntry)
+	if entry, ok := objectCache.Get(rawURL); ok {
 		if time.Now().Before(entry.expires) {
 			return entry.obj, nil
 		}
-		objectCache.Delete(rawURL)
+		objectCache.Remove(rawURL)
 	}
 
+	fetchMu.Lock()
+	if call, ok := fetchInFlight[rawURL]; ok {
+		fetchMu.Unlock()
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// If the request we waited on was cut short by its own caller's
+		// context, that says nothing about the object: fetch it ourselves.
+		if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+			return fetchObject(ctx, rawURL)
+		}
+		return call.obj, call.err
+	}
+	call := &fetchCall{done: make(chan struct{})}
+	fetchInFlight[rawURL] = call
+	fetchMu.Unlock()
+
+	call.obj, call.err = fetchObject(ctx, rawURL)
+
+	fetchMu.Lock()
+	delete(fetchInFlight, rawURL)
+	fetchMu.Unlock()
+	close(call.done)
+	return call.obj, call.err
+}
+
+// fetchObject performs the HTTP GET for FetchObject and caches a success.
+func fetchObject(ctx context.Context, rawURL string) (map[string]interface{}, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -138,11 +170,11 @@ func FetchObject(ctx context.Context, rawURL string) (map[string]interface{}, er
 	}
 
 	var obj map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxObjectBytes)).Decode(&obj); err != nil {
 		return nil, fmt.Errorf("decode response from %s: %w", rawURL, err)
 	}
 
-	objectCache.Store(rawURL, cacheEntry{obj: obj, expires: time.Now().Add(objectCacheTTL)})
+	objectCache.Add(rawURL, cacheEntry{obj: obj, expires: time.Now().Add(objectCacheTTL)})
 	return obj, nil
 }
 
@@ -157,7 +189,7 @@ func FetchActor(ctx context.Context, actorURL string) (*Actor, error) {
 
 // InvalidateCache removes a URL from the object cache.
 func InvalidateCache(rawURL string) {
-	objectCache.Delete(rawURL)
+	objectCache.Remove(rawURL)
 }
 
 // WebFingerResolve resolves a Fediverse handle (e.g. "alice@mastodon.social")
@@ -172,12 +204,11 @@ func WebFingerResolve(ctx context.Context, handle string) (string, error) {
 
 	// Check cache. Handles are lowercased so "Alice@X" and "alice@X" share one entry.
 	cacheKey := strings.ToLower(handle)
-	if cached, ok := wfCache.Load(cacheKey); ok {
-		entry := cached.(wfCacheEntry)
+	if entry, ok := wfCache.Get(cacheKey); ok {
 		if time.Now().Before(entry.expires) {
 			return entry.actorURL, nil
 		}
-		wfCache.Delete(cacheKey)
+		wfCache.Remove(cacheKey)
 	}
 
 	wfURL := "https://" + domain + "/.well-known/webfinger?resource=acct:" + handle
@@ -206,13 +237,13 @@ func WebFingerResolve(ctx context.Context, handle string) (string, error) {
 			Href string `json:"href"`
 		} `json:"links"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&wf); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxWebFingerBytes)).Decode(&wf); err != nil {
 		return "", fmt.Errorf("webfinger decode: %w", err)
 	}
 
 	for _, link := range wf.Links {
 		if link.Rel == "self" && isAPMediaType(link.Type) {
-			wfCache.Store(cacheKey, wfCacheEntry{actorURL: link.Href, expires: time.Now().Add(objectCacheTTL)})
+			wfCache.Add(cacheKey, wfCacheEntry{actorURL: link.Href, expires: time.Now().Add(objectCacheTTL)})
 			return link.Href, nil
 		}
 	}

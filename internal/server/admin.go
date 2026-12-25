@@ -146,10 +146,16 @@ func (s *Server) handleAdminFollowers(w http.ResponseWriter, r *http.Request) {
 		fedItems = append(fedItems, followerEntry{URL: url})
 	}
 
+	// One query for all handles instead of one per follower.
+	handles, err := s.store.GetKVPrefix("bsky_follower_handle_")
+	if err != nil {
+		slog.Warn("admin bsky follower handles query failed", "error", err)
+	}
+
 	bskyItems := make([]followerEntry, 0, len(bskyFollowerIDs))
 	for _, id := range bskyFollowerIDs {
 		did := strings.TrimPrefix(id, "bsky:")
-		handle, _ := s.store.GetKV("bsky_follower_handle_" + did)
+		handle := handles["bsky_follower_handle_"+did]
 		if handle == "" {
 			handle = did
 		}

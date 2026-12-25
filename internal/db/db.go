@@ -24,6 +24,10 @@ import (
 // virtually all live AP traffic (recent posts, reactions, follows).
 const objectCacheSize = 50_000
 
+// actorKeyCacheSize bounds the pubkey → actor URL cache. A kind-3 contact list
+// resolves every followed pubkey, so this should exceed a large follow list.
+const actorKeyCacheSize = 20_000
+
 // Store wraps a database connection and provides all data access methods.
 type Store struct {
 	db     *sql.DB
@@ -33,6 +37,10 @@ type Store struct {
 	// fall through to the DB; eviction is invisible to correctness.
 	objectsByAP    *cache.LRU[string, string] // ap_id → nostr_id
 	objectsByNostr *cache.LRU[string, string] // nostr_id → ap_id
+	// actorsByKey caches actor_keys lookups. Rows are insert-only (a derived
+	// pubkey always maps to the same actor), so only hits are cached and
+	// entries never need invalidating.
+	actorsByKey *cache.LRU[string, string] // pubkey → ap_actor_url
 }
 
 // Open opens a database connection. The URL can be:
@@ -67,12 +75,18 @@ func Open(databaseURL string) (*Store, error) {
 		)
 	}
 
+	return newStore(db, driver), nil
+}
+
+// newStore wraps an open database handle with the Store's caches.
+func newStore(db *sql.DB, driver string) *Store {
 	return &Store{
 		db:             db,
 		driver:         driver,
 		objectsByAP:    cache.New[string, string](objectCacheSize),
 		objectsByNostr: cache.New[string, string](objectCacheSize),
-	}, nil
+		actorsByKey:    cache.New[string, string](actorKeyCacheSize),
+	}
 }
 
 // Migrate runs all pending database migrations.
@@ -420,11 +434,15 @@ func (s *Store) GetAllActorURLs() ([]string, error) {
 
 // GetActorForKey returns the AP actor URL for a derived Nostr pubkey, if known.
 func (s *Store) GetActorForKey(pubkey string) (string, bool) {
+	if v, ok := s.actorsByKey.Get(pubkey); ok {
+		return v, true
+	}
 	var apActorURL string
 	err := s.db.QueryRow(s.rebind(`SELECT ap_actor_url FROM actor_keys WHERE pubkey = ?`), pubkey).Scan(&apActorURL)
 	if err != nil {
 		return "", false
 	}
+	s.actorsByKey.Add(pubkey, apActorURL)
 	return apActorURL, true
 }
 
@@ -521,6 +539,27 @@ func (s *Store) GetKV(key string) (string, bool) {
 		return "", false
 	}
 	return value, true
+}
+
+// GetKVPrefix returns every key-value pair whose key starts with prefix, in one
+// query. Use it instead of a GetKV call per item when listing.
+func (s *Store) GetKVPrefix(prefix string) (map[string]string, error) {
+	// Escape LIKE wildcards: keys such as "bsky_follow_" contain underscores.
+	pattern := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix) + "%"
+	rows, err := s.db.Query(s.rebind(`SELECT key, value FROM kv WHERE key LIKE ? ESCAPE '\'`), pattern)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		result[k] = v
+	}
+	return result, rows.Err()
 }
 
 // ─── Audit log ────────────────────────────────────────────────────────────────

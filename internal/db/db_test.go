@@ -20,7 +20,7 @@ func openMemStore(t *testing.T) *Store {
 	}
 	conn.SetMaxOpenConns(1)
 	t.Cleanup(func() { conn.Close() })
-	return &Store{db: conn, driver: "sqlite"}
+	return newStore(conn, "sqlite")
 }
 
 func TestMigrate_FreshDB(t *testing.T) {
@@ -240,5 +240,59 @@ func TestActorInboxes(t *testing.T) {
 	}
 	if got, _ := s.GetActorInboxes([]string{urls[3], "https://solo.example/users/a"}); len(got) != 0 {
 		t.Errorf("records remain after delete: %v", got)
+	}
+}
+
+func TestGetActorForKey_CachesHitsOnly(t *testing.T) {
+	s := openMemStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	// A miss must not be cached: the mapping can be stored later.
+	if _, ok := s.GetActorForKey("pk1"); ok {
+		t.Fatal("unexpected hit")
+	}
+	if err := s.StoreActorKey("pk1", "https://example.com/users/a"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // second read is served from the cache
+		if got, ok := s.GetActorForKey("pk1"); !ok || got != "https://example.com/users/a" {
+			t.Fatalf("read %d: got %q, %v", i, got, ok)
+		}
+	}
+}
+
+func TestGetKVPrefix(t *testing.T) {
+	s := openMemStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"bsky_follow_did:a":        "rkey-a",
+		"bsky_follow_did:b":        "rkey-b",
+		"bsky_follow_handle_did:a": "a.example",
+		"bskyXfollowXdid:c":        "underscore must not act as a wildcard",
+		"other":                    "x",
+	} {
+		if err := s.SetKV(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.GetKVPrefix("bsky_follow_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"bsky_follow_did:a":        "rkey-a",
+		"bsky_follow_did:b":        "rkey-b",
+		"bsky_follow_handle_did:a": "a.example",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
 	}
 }

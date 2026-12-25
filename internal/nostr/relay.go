@@ -3,6 +3,7 @@ package nostr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
-	"golang.org/x/time/rate"
 )
 
 // IsValidRelayURL reports whether u is acceptable for use as a Nostr relay
@@ -405,15 +405,9 @@ type Publisher struct {
 	circuits map[string]*relayCircuit
 	pool     *nostr.SimplePool
 	poolOnce sync.Once
-	limiter  *rate.Limiter
-	// Enqueuer, when non-nil, routes publish calls through the outbox queue.
+	// Enqueuer routes publish calls through the outbox queue. Required.
 	Enqueuer PublishEnqueuer
 }
-
-const (
-	publishRateLimit = rate.Limit(2) // 2 events per second per publisher
-	publishRateBurst = 5             // burst allowance to handle short threads
-)
 
 // NewPublisher creates a new Publisher.
 func NewPublisher(writeRelays []string) *Publisher {
@@ -424,7 +418,6 @@ func NewPublisher(writeRelays []string) *Publisher {
 	return &Publisher{
 		relays:   append([]string{}, writeRelays...),
 		circuits: circuits,
-		limiter:  rate.NewLimiter(publishRateLimit, publishRateBurst),
 	}
 }
 
@@ -523,129 +516,54 @@ func (p *Publisher) getPool() *nostr.SimplePool {
 	return p.pool
 }
 
-// Publish publishes an event to all configured write relays.
-// Relays with open circuits are skipped. If at least one relay succeeds, no error is returned.
-// An independent 15-second timeout is used so short-lived caller contexts don't abort delivery.
+// errNoEnqueuer is returned by Publish when the Publisher was built without an
+// outbox enqueuer. Delivery always goes through the outbox.
+var errNoEnqueuer = errors.New("relay publish: no outbox enqueuer configured")
+
+// Publish queues an event for delivery to every configured write relay. The
+// outbox workers perform the actual relay publish (with retry and backoff), so
+// a nil return means "queued", not "delivered".
 func (p *Publisher) Publish(ctx context.Context, event *nostr.Event) error {
+	if p.Enqueuer == nil {
+		return errNoEnqueuer
+	}
+
 	p.mu.RLock()
 	allRelays := append([]string{}, p.relays...)
 	p.mu.RUnlock()
-
-	if p.Enqueuer != nil {
-		eventJSON, err := json.Marshal(event)
-		if err != nil {
-			return fmt.Errorf("relay publish: marshal event: %w", err)
-		}
-		payload := string(eventJSON)
-		priority := 1
-		switch event.Kind {
-		case 7, 6, 5:
-			priority = 0
-		case 0, 10002:
-			priority = 2
-		}
-		for _, url := range allRelays {
-			// Skip relays that are disabled until manual reset (PoW lock or
-			// auto-quarantine). Enqueuing for a dead relay is what lets the outbox
-			// backlog grow without bound, so never queue work we won't attempt.
-			if p.getCircuit(url).isDisabled() {
-				slog.Debug("skipping disabled relay for enqueue", "relay", url, "kind", event.Kind)
-				continue
-			}
-			if !p.IsKindAllowed(url, event.Kind) {
-				slog.Debug("skipping relay: kind not allowed", "relay", url, "kind", event.Kind)
-				continue
-			}
-			if err := p.Enqueuer.EnqueueRelay(url, payload, priority, event.ID); err != nil {
-				slog.Warn("relay publish: failed to enqueue", "relay", url, "error", err)
-			}
-		}
-		return nil
-	}
 
 	if len(allRelays) == 0 {
 		slog.Warn("no write relays configured; event not published", "id", event.ID, "kind", event.Kind)
 		return nil
 	}
 
-	// Skip relays with open circuits to avoid hammering unreachable endpoints.
-	active := make([]string, 0, len(allRelays))
+	eventJSON, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("relay publish: marshal event: %w", err)
+	}
+	payload := string(eventJSON)
+	priority := 1
+	switch event.Kind {
+	case 7, 6, 5:
+		priority = 0
+	case 0, 10002:
+		priority = 2
+	}
 	for _, url := range allRelays {
-		if p.getCircuit(url).isOpen() {
-			slog.Debug("skipping relay with open circuit", "relay", url, "id", event.ID)
-		} else {
-			active = append(active, url)
+		// Skip relays that are disabled until manual reset (PoW lock or
+		// auto-quarantine). Enqueuing for a dead relay is what lets the outbox
+		// backlog grow without bound, so never queue work we won't attempt.
+		if p.getCircuit(url).isDisabled() {
+			slog.Debug("skipping disabled relay for enqueue", "relay", url, "kind", event.Kind)
+			continue
 		}
-	}
-
-	if len(active) == 0 {
-		slog.Warn("all relay circuits are open; event not published",
-			"id", event.ID, "skipped", len(allRelays))
-		return fmt.Errorf("all %d relays have open circuits", len(allRelays))
-	}
-
-	// Wait for an outbound rate limit token so we don't trip anti-spam
-	// circuits on strict relays (e.g. relay.damus.io) during sync bursts.
-	if err := p.limiter.Wait(ctx); err != nil {
-		return fmt.Errorf("outbound rate limit wait: %w", err)
-	}
-
-	// Honour explicit cancellation but otherwise use an independent deadline.
-	publishCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-publishCtx.Done():
+		if !p.IsKindAllowed(url, event.Kind) {
+			slog.Debug("skipping relay: kind not allowed", "relay", url, "kind", event.Kind)
+			continue
 		}
-	}()
-
-	var published, failed int
-	for result := range p.getPool().PublishMany(publishCtx, active, *event) {
-		cb := p.getCircuit(result.RelayURL)
-		if result.Error != nil {
-			if isPowRequired(result.Error) {
-				// Relay requires NIP-13 proof-of-work which klistr doesn't mine.
-				// Permanently disable until the user removes it or resets the circuit.
-				cb.openForPoW()
-				slog.Warn("relay requires proof-of-work (NIP-13); disabling until manually reset — consider removing this relay",
-					"relay", result.RelayURL, "error", result.Error)
-			} else if isPolicyRejection(result.Error) {
-				// Relay is healthy but rejected the event content via NIP-01.
-				// Record success to keep circuit closed (preventing IP bans is not needed).
-				cb.recordSuccess()
-				slog.Debug("relay rejected event by policy", "relay", result.RelayURL, "id", event.ID, "error", result.Error)
-				failed++ // Count as publish failure for this specific event
-			} else {
-				justOpened, justQuarantined := cb.recordFailure()
-				if justQuarantined {
-					slog.Warn("relay auto-disabled after sustained failure; re-enable via /web reset, or restart to retry",
-						"relay", result.RelayURL, "unreachable_for", quarantineAfter, "error", result.Error)
-				} else if justOpened {
-					slog.Warn("relay circuit opened; will retry in 5 minutes",
-						"relay", result.RelayURL, "error", result.Error)
-				} else if st := cb.status(result.RelayURL); !st.CircuitOpen {
-					// Below threshold: log the individual failure.
-					slog.Warn("failed to publish event",
-						"relay", result.RelayURL, "id", event.ID, "error", result.Error,
-						"fail_count", st.FailCount)
-				}
-				// Circuit already open (not just opened): suppress log to avoid spam.
-			}
-			failed++
-		} else {
-			wasOpen := cb.recordSuccess()
-			if wasOpen {
-				slog.Info("relay recovered", "relay", result.RelayURL)
-			}
-			slog.Debug("published event", "relay", result.RelayURL, "id", event.ID, "kind", event.Kind)
-			published++
+		if err := p.Enqueuer.EnqueueRelay(url, payload, priority, event.ID); err != nil {
+			slog.Warn("relay publish: failed to enqueue", "relay", url, "error", err)
 		}
-	}
-
-	if published == 0 && failed > 0 {
-		return fmt.Errorf("failed to publish to all %d active relays", failed)
 	}
 	return nil
 }

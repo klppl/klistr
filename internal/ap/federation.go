@@ -35,8 +35,7 @@ type Federator struct {
 	GetFollowers func(actorURL string) ([]string, error)
 	// Concurrency caps simultaneous outbound HTTP requests. 0 uses the package default (10).
 	Concurrency int
-	// Enqueuer, when non-nil, routes deliveries through the outbox queue
-	// instead of performing inline HTTP POSTs.
+	// Enqueuer routes deliveries through the outbox queue. Required.
 	Enqueuer Enqueuer
 
 	// perHostLimiter holds per-origin *rate.Limiter values, bounded so that
@@ -56,7 +55,7 @@ func (f *Federator) concurrency() int {
 }
 
 // federationConcurrency caps the number of concurrent outbound HTTP requests
-// used both for actor fetches (resolveInboxes) and activity delivery (Federate).
+// used for actor fetches (resolveInboxes).
 const federationConcurrency = 10
 
 // federationHostRate / federationHostBurst control how quickly we may deliver
@@ -92,8 +91,9 @@ func (f *Federator) hostLimiter(inbox string) *rate.Limiter {
 	return lim
 }
 
-// Federate distributes an activity to all relevant inboxes.
-// It resolves follower lists, fetches actor inboxes, and delivers via HTTP.
+// Federate queues an activity for delivery to all relevant inboxes. It
+// resolves follower lists and actor inboxes, then enqueues one outbox item per
+// inbox; the outbox workers perform the signed HTTP POSTs.
 func (f *Federator) Federate(ctx context.Context, activity map[string]interface{}) {
 	id, _ := activity["id"].(string)
 	activityType, _ := activity["type"].(string)
@@ -107,65 +107,26 @@ func (f *Federator) Federate(ctx context.Context, activity map[string]interface{
 		"inboxes", len(inboxes),
 	)
 
-	if f.Enqueuer != nil {
-		payloadBytes, err := json.Marshal(activity)
-		if err != nil {
-			slog.Warn("federation: failed to marshal activity", "id", id, "error", err)
-			return
-		}
-		payload := string(payloadBytes)
-		for inbox := range inboxes {
-			if err := f.Enqueuer.EnqueueAP(inbox, payload, f.priorityFor(activityType), id); err != nil {
-				slog.Warn("federation: failed to enqueue", "inbox", inbox, "error", err)
-			}
-		}
-		slog.Debug("federation enqueued",
-			"id", id,
-			"type", activityType,
-			"inboxes", len(inboxes),
-		)
+	if f.Enqueuer == nil {
+		slog.Warn("federation: no outbox enqueuer configured; activity dropped", "id", id, "type", activityType)
 		return
 	}
 
-	// Deliver to all inboxes in parallel, bounded to avoid overwhelming remote
-	// servers and exhausting local resources during large fan-outs.
-	sem := make(chan struct{}, f.concurrency())
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var success, failed int
-
-	for inbox := range inboxes {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(inbox string) {
-			defer func() { <-sem; wg.Done() }()
-			// Respect per-origin rate limit before sending.
-			if err := f.hostLimiter(inbox).Wait(ctx); err != nil {
-				slog.Debug("federation rate limit cancelled", "inbox", inbox)
-				mu.Lock()
-				failed++
-				mu.Unlock()
-				return
-			}
-			if err := DeliverActivity(ctx, inbox, activity, f.KeyID, f.PrivateKey); err != nil {
-				slog.Warn("federation failed", "inbox", inbox, "error", err)
-				mu.Lock()
-				failed++
-				mu.Unlock()
-			} else {
-				mu.Lock()
-				success++
-				mu.Unlock()
-			}
-		}(inbox)
+	payloadBytes, err := json.Marshal(activity)
+	if err != nil {
+		slog.Warn("federation: failed to marshal activity", "id", id, "error", err)
+		return
 	}
-	wg.Wait()
-
-	slog.Debug("federation complete",
+	payload := string(payloadBytes)
+	for inbox := range inboxes {
+		if err := f.Enqueuer.EnqueueAP(inbox, payload, f.priorityFor(activityType), id); err != nil {
+			slog.Warn("federation: failed to enqueue", "inbox", inbox, "error", err)
+		}
+	}
+	slog.Debug("federation enqueued",
 		"id", id,
 		"type", activityType,
-		"success", success,
-		"failed", failed,
+		"inboxes", len(inboxes),
 	)
 }
 

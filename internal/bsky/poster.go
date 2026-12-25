@@ -32,102 +32,77 @@ type Poster struct {
 	Store           PosterStore
 	LocalDomain     string
 	ExternalBaseURL string
-	// Enqueuer, when non-nil, routes Bluesky posts through the outbox queue.
+	// Enqueuer routes Bluesky posts through the outbox queue. Required.
 	Enqueuer PosterEnqueuer
 }
 
-// Handle processes a Nostr event and mirrors it to Bluesky when appropriate.
-// Called from nostr.Handler; runs in a goroutine.
+// Handle queues a Nostr event for mirroring to Bluesky. Called from
+// nostr.Handler; runs in a goroutine. The outbox worker later calls
+// HandleDirect to perform the XRPC calls.
 func (p *Poster) Handle(ctx context.Context, event *nostr.Event) {
-	if p.Enqueuer != nil {
-		if _, exists := p.Store.GetAPIDForObject(event.ID); exists {
-			return
-		}
-		type bskyPayload struct {
-			Kind    int          `json:"kind"`
-			EventID string       `json:"event_id"`
-			Event   *nostr.Event `json:"event"`
-		}
-		payload, err := json.Marshal(bskyPayload{
-			Kind:    event.Kind,
-			EventID: event.ID,
-			Event:   event,
-		})
-		if err != nil {
-			slog.Warn("bsky: failed to marshal event for outbox", "id", event.ID, "error", err)
-			return
-		}
-		priority := 1
-		switch event.Kind {
-		case 7, 6, 5, 9735:
-			priority = 0
-		}
-		if err := p.Enqueuer.EnqueueBsky(p.Client.PDSURL, string(payload), priority, event.ID); err != nil {
-			slog.Warn("bsky: failed to enqueue", "id", event.ID, "error", err)
-		}
+	if p.Enqueuer == nil {
+		slog.Warn("bsky: no outbox enqueuer configured; event not mirrored", "id", event.ID)
 		return
 	}
-
+	if _, exists := p.Store.GetAPIDForObject(event.ID); exists {
+		return
+	}
+	type bskyPayload struct {
+		Kind    int          `json:"kind"`
+		EventID string       `json:"event_id"`
+		Event   *nostr.Event `json:"event"`
+	}
+	payload, err := json.Marshal(bskyPayload{
+		Kind:    event.Kind,
+		EventID: event.ID,
+		Event:   event,
+	})
+	if err != nil {
+		slog.Warn("bsky: failed to marshal event for outbox", "id", event.ID, "error", err)
+		return
+	}
+	priority := 1
 	switch event.Kind {
-	case 1:
-		p.handleKind1(ctx, event)
-	case 5:
-		p.handleKind5(ctx, event)
-	case 6:
-		p.handleKind6(ctx, event)
-	case 7:
-		p.handleKind7(ctx, event)
-	case 9735:
-		p.handleKind9735(ctx, event)
+	case 7, 6, 5, 9735:
+		priority = 0
+	}
+	if err := p.Enqueuer.EnqueueBsky(p.Client.PDSURL, string(payload), priority, event.ID); err != nil {
+		slog.Warn("bsky: failed to enqueue", "id", event.ID, "error", err)
 	}
 }
 
-// HandleDirect processes a Nostr event with direct Bluesky delivery (no outbox).
-// Called by outbox workers to perform the actual XRPC calls.
-// Returns an error if the primary delivery action fails, so the outbox can retry.
+// HandleDirect performs the Bluesky XRPC calls for a Nostr event. Called by
+// the outbox worker. Returns an error if the primary delivery action fails, so
+// the outbox can retry.
 func (p *Poster) HandleDirect(ctx context.Context, event *nostr.Event) error {
 	switch event.Kind {
 	case 1:
-		return p.handleKind1Direct(ctx, event)
+		if _, exists := p.Store.GetAPIDForObject(event.ID); exists {
+			return nil // already bridged, not an error
+		}
+		return p.postNote(ctx, event)
 	case 5:
-		return p.handleKind5Direct(ctx, event)
+		return p.deleteBridged(ctx, event)
 	case 6:
-		return p.handleKind6Direct(ctx, event)
+		return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.repost", repostType)
 	case 7:
-		return p.handleKind7Direct(ctx, event)
+		// Only bridge "+" reactions (not emoji reactions).
+		if event.Content != "+" && event.Content != "" {
+			return nil
+		}
+		return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.like", likeType)
 	case 9735:
-		return p.handleKind9735Direct(ctx, event)
+		// Zap receipts are bridged as likes.
+		return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.like", likeType)
 	}
 	return nil
 }
 
-// handleKind1Direct is like handleKind1 but returns errors for outbox retry.
-func (p *Poster) handleKind1Direct(ctx context.Context, event *nostr.Event) error {
-	if _, exists := p.Store.GetAPIDForObject(event.ID); exists {
-		return nil // already bridged, not an error
-	}
-	return p.postNote(ctx, event)
-}
-
-// handleKind1 posts a Nostr note to Bluesky.
-func (p *Poster) handleKind1(ctx context.Context, event *nostr.Event) {
-	if err := p.handleKind1Direct(ctx, event); err != nil {
-		slog.Warn("bsky: failed to post note", "id", event.ID, "error", err)
-	}
-}
-
-// handleKind5 deletes previously bridged posts on Bluesky. Errors are logged
-// only; for retry-aware delivery use handleKind5Direct.
-func (p *Poster) handleKind5(ctx context.Context, event *nostr.Event) {
-	if err := p.handleKind5Direct(ctx, event); err != nil {
-		slog.Warn("bsky: handleKind5 delete failed", "id", event.ID, "error", err)
-	}
-}
-
-// handleKind5Direct deletes bridged posts and returns the first error encountered
-// so the outbox can retry. The object mapping is removed only after a successful
-// DeleteRecord, so a retried attempt finds the same URI and re-issues the delete.
-func (p *Poster) handleKind5Direct(ctx context.Context, event *nostr.Event) error {
+// deleteBridged handles kind-5: it deletes bridged posts and returns the first
+// error encountered so the outbox can retry. The object mapping is removed only
+// after a successful DeleteRecord, so a retried attempt finds the same URI and
+// re-issues the delete.
+func (p *Poster) deleteBridged(ctx context.Context, event *nostr.Event) error {
 	var firstErr error
 	for _, tag := range event.Tags {
 		if len(tag) < 2 || tag[0] != "e" {
@@ -163,46 +138,6 @@ func (p *Poster) handleKind5Direct(ctx context.Context, event *nostr.Event) erro
 		}
 	}
 	return firstErr
-}
-
-// handleKind6 reposts a bridged note on Bluesky.
-func (p *Poster) handleKind6(ctx context.Context, event *nostr.Event) {
-	if err := p.handleKind6Direct(ctx, event); err != nil {
-		slog.Warn("bsky: failed to repost", "id", event.ID, "error", err)
-	}
-}
-
-// handleKind7 likes a bridged note on Bluesky.
-func (p *Poster) handleKind7(ctx context.Context, event *nostr.Event) {
-	if err := p.handleKind7Direct(ctx, event); err != nil {
-		slog.Warn("bsky: failed to like", "id", event.ID, "error", err)
-	}
-}
-
-// handleKind9735 bridges a zap receipt as a Bluesky like.
-func (p *Poster) handleKind9735(ctx context.Context, event *nostr.Event) {
-	if err := p.handleKind9735Direct(ctx, event); err != nil {
-		slog.Warn("bsky: failed to bridge zap as like", "id", event.ID, "error", err)
-	}
-}
-
-// handleKind6Direct reposts a bridged note on Bluesky, returning errors for outbox retry.
-func (p *Poster) handleKind6Direct(ctx context.Context, event *nostr.Event) error {
-	return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.repost", repostType)
-}
-
-// handleKind7Direct likes a bridged note on Bluesky, returning errors for outbox retry.
-func (p *Poster) handleKind7Direct(ctx context.Context, event *nostr.Event) error {
-	// Only bridge "+" reactions (not emoji reactions).
-	if event.Content != "+" && event.Content != "" {
-		return nil
-	}
-	return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.like", likeType)
-}
-
-// handleKind9735Direct bridges a zap receipt as a Bluesky like, returning errors for outbox retry.
-func (p *Poster) handleKind9735Direct(ctx context.Context, event *nostr.Event) error {
-	return p.resolveAndCreateLikeOrRepost(ctx, event, "app.bsky.feed.like", likeType)
 }
 
 // resolveAndCreateLikeOrRepost resolves a target Nostr event ID from e-tags to an

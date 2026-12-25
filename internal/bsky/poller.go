@@ -173,12 +173,12 @@ func (p *Poller) pollNotifications(ctx context.Context) {
 		n := &allNew[i]
 		if stalled {
 			slog.Debug("bsky poller: deferring notification due to earlier transient failure",
-				"uri", n.URI, "indexedAt", n.IndexedAt)
+				"uri", n.URI, "indexed_at", n.IndexedAt)
 			continue
 		}
 		if !p.handleNotification(ctx, n) {
 			slog.Warn("bsky poller: notification deferred for retry",
-				"uri", n.URI, "indexedAt", n.IndexedAt)
+				"uri", n.URI, "indexed_at", n.IndexedAt)
 			stalled = true
 			continue
 		}
@@ -597,7 +597,7 @@ func (p *Poller) bridgeReply(ctx context.Context, n *Notification) bool {
 		parentNostrID, ok = p.Store.GetNostrIDForObject(parentURI)
 		if !ok {
 			slog.Debug("bsky poller: reply parent not bridged after ancestor fetch, dropping",
-				"parentURI", parentURI, "author", n.Author.Handle)
+				"parent_uri", parentURI, "author", n.Author.Handle)
 			return true // permanent drop — ancestor chain unrecoverable
 		}
 	}
@@ -632,7 +632,7 @@ func (p *Poller) bridgeReply(ctx context.Context, n *Notification) bool {
 	}
 
 	slog.Info("bsky poller: bridged reply into nostr thread",
-		"author", n.Author.Handle, "parentNostrID", parentNostrID[:8])
+		"author", n.Author.Handle, "parent_nostr_id", parentNostrID[:8])
 	return true
 }
 

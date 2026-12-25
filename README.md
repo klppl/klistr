@@ -24,7 +24,7 @@ Your Nostr key → relay subscription (author filter)
 
 Fediverse user → POST /inbox        Bluesky notification poll (30s)
                        ↓                         ↓
-              ap.APHandler               bsky.Poller
+              ap.Handler               bsky.Poller
                        ↓                         ↓
          Nostr Publisher → relay ←───────────────┘
 ```

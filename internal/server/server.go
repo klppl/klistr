@@ -189,7 +189,7 @@ type Server struct {
 	cfg            *config.Config
 	store          *db.Store
 	keyPair        *ap.KeyPair
-	apHandler      *ap.APHandler
+	apHandler      *ap.Handler
 	router         *chi.Mux
 	actorKeyStore  ActorKeyStore
 	actorResolver  ActorResolver
@@ -223,7 +223,7 @@ type Server struct {
 }
 
 // New creates a new Server.
-func New(cfg *config.Config, store *db.Store, keyPair *ap.KeyPair, apHandler *ap.APHandler, actorKeyStore ActorKeyStore, actorResolver ActorResolver) *Server {
+func New(cfg *config.Config, store *db.Store, keyPair *ap.KeyPair, apHandler *ap.Handler, actorKeyStore ActorKeyStore, actorResolver ActorResolver) *Server {
 	tokenBytes := make([]byte, 16)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		panic("crypto/rand failed: " + err.Error())

@@ -83,27 +83,27 @@ func (h *Handler) Handle(ctx context.Context, event *nostr.Event) {
 
 	switch event.Kind {
 	case 0:
-		h.handleKind0(ctx, event)
+		h.handleMetadata(ctx, event)
 	case 1:
-		h.handleKind1(ctx, event)
+		h.handleNote(ctx, event)
 	case 3:
-		h.handleKind3(ctx, event)
+		h.handleContacts(ctx, event)
 	case 5:
-		h.handleKind5(ctx, event)
+		h.handleDeletion(ctx, event)
 	case 6:
-		h.handleKind6(ctx, event)
+		h.handleRepost(ctx, event)
 	case 7:
-		h.handleKind7(ctx, event)
+		h.handleReaction(ctx, event)
 	case 9735:
-		h.handleKind9735(ctx, event)
+		h.handleZapReceipt(ctx, event)
 	case 10000:
-		h.handleKind10000(ctx, event)
+		h.handleMuteList(ctx, event)
 	case 10002:
-		h.handleKind10002(event)
+		h.handleRelayList(event)
 	case 1068:
-		h.handleKind1068(ctx, event)
+		h.handlePoll(ctx, event)
 	case 30023:
-		h.handleKind30023(ctx, event)
+		h.handleArticle(ctx, event)
 	}
 
 	// Mirror to Bluesky if bridge is configured.
@@ -121,13 +121,13 @@ func (h *Handler) Handle(ctx context.Context, event *nostr.Event) {
 
 // ─── Event handlers ───────────────────────────────────────────────────────────
 
-func (h *Handler) handleKind0(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleMetadata(ctx context.Context, event *nostr.Event) {
 	actor := ap.ToActor(event, h.TC)
 	activity := ap.BuildUpdate(actor)
 	h.Federator.Federate(ctx, activity)
 }
 
-func (h *Handler) handleKind1(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleNote(ctx context.Context, event *nostr.Event) {
 	if ap.IsRepost(event) {
 		activity := ap.ToAnnounce(event, h.TC)
 		if activity != nil {
@@ -140,21 +140,21 @@ func (h *Handler) handleKind1(ctx context.Context, event *nostr.Event) {
 	}
 }
 
-func (h *Handler) handleKind5(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleDeletion(ctx context.Context, event *nostr.Event) {
 	activity := ap.ToDelete(event, h.TC)
 	if activity != nil {
 		h.Federator.Federate(ctx, ap.ActivityToMap(activity))
 	}
 }
 
-func (h *Handler) handleKind6(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleRepost(ctx context.Context, event *nostr.Event) {
 	activity := ap.ToAnnounce(event, h.TC)
 	if activity != nil {
 		h.Federator.Federate(ctx, ap.ActivityToMap(activity))
 	}
 }
 
-func (h *Handler) handleKind7(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleReaction(ctx context.Context, event *nostr.Event) {
 	content := event.Content
 	if content == "+" || content == "" {
 		activity := ap.ToLike(event, h.TC)
@@ -169,18 +169,18 @@ func (h *Handler) handleKind7(ctx context.Context, event *nostr.Event) {
 	}
 }
 
-func (h *Handler) handleKind9735(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleZapReceipt(ctx context.Context, event *nostr.Event) {
 	activity := ap.ToZap(event, h.TC)
 	if activity != nil {
 		h.Federator.Federate(ctx, activity)
 	}
 }
 
-// handleKind10002 processes a NIP-65 relay list event and reconciles the
+// handleRelayList processes a NIP-65 relay list event and reconciles the
 // running relay configuration to match.  Relays present in the event but
 // absent from the current list are added; relays no longer listed are removed.
 // Each change is persisted via RelayUpdater so it survives restarts.
-func (h *Handler) handleKind10002(event *nostr.Event) {
+func (h *Handler) handleRelayList(event *nostr.Event) {
 	if h.RelayUpdater == nil {
 		return
 	}
@@ -229,7 +229,7 @@ func (h *Handler) handleKind10002(event *nostr.Event) {
 	}
 }
 
-func (h *Handler) handleKind10000(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleMuteList(ctx context.Context, event *nostr.Event) {
 	if h.MuteStore == nil {
 		return
 	}
@@ -344,21 +344,21 @@ func (h *Handler) resolveBskyDID(pubkey string) (string, bool) {
 	return val, true
 }
 
-func (h *Handler) handleKind1068(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handlePoll(ctx context.Context, event *nostr.Event) {
 	question := ap.ToQuestion(event, h.TC)
 	if question != nil {
 		h.Federator.Federate(ctx, ap.BuildCreate(question, h.TC.LocalDomain))
 	}
 }
 
-func (h *Handler) handleKind30023(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleArticle(ctx context.Context, event *nostr.Event) {
 	article := ap.ToArticle(event, h.TC)
 	if article != nil {
 		h.Federator.Federate(ctx, ap.BuildCreate(article, h.TC.LocalDomain))
 	}
 }
 
-func (h *Handler) handleKind3(ctx context.Context, event *nostr.Event) {
+func (h *Handler) handleContacts(ctx context.Context, event *nostr.Event) {
 	if h.Store == nil {
 		return
 	}

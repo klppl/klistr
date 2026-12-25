@@ -128,7 +128,7 @@ func (s *Server) handleFollowChange(w http.ResponseWriter, r *http.Request, add 
 		if add {
 			kind3Published, err = s.addFediverseFollow(ctx, req.Handle, localActorURL)
 		} else {
-			// removeFediverseFollow's design relies on kind-3 echo via handleKind3
+			// removeFediverseFollow's design relies on kind-3 echo via handleContacts
 			// to send the AP Undo Follow — if kind-3 publish fails, nothing happened,
 			// so it is reported as a real error rather than kind_3_pending.
 			err = s.removeFediverseFollow(ctx, req.Handle, localActorURL)
@@ -218,7 +218,7 @@ func (s *Server) removeFediverseFollow(ctx context.Context, handleOrURL, localAc
 		return err
 	}
 
-	// handleKind3 (triggered by the relay echoing the kind-3 event) will detect
+	// handleContacts (triggered by the relay echoing the kind-3 event) will detect
 	// the removal and send the AP Undo Follow + remove from DB.
 	slog.Info("remove fediverse follow: published kind-3 without actor", "actor", actorURL)
 	return nil
@@ -313,7 +313,7 @@ func (s *Server) removeBskyFollow(ctx context.Context, handleOrDID, localActorUR
 		return false, err
 	}
 
-	// Explicitly remove from DB (handleKind3 won't clean up Bluesky entries).
+	// Explicitly remove from DB (handleContacts won't clean up Bluesky entries).
 	if err := s.store.RemoveFollow(localActorURL, "bsky:"+did); err != nil {
 		slog.Warn("remove bsky follow: failed to remove from db", "error", err)
 	}
@@ -527,9 +527,9 @@ func (s *Server) handleWipeFollows(w http.ResponseWriter, r *http.Request) {
 
 	// Single merged kind-3 publish: the merge function preserves Bluesky
 	// follows via its own DB scan; the removals list strips the AP ones.
-	// The relay echoes the event back and handleKind3 reads the DB to compute
+	// The relay echoes the event back and handleContacts reads the DB to compute
 	// which AP actors to Undo Follow — so we must publish FIRST and only
-	// then clear the AP rows from the DB, otherwise handleKind3 sees no
+	// then clear the AP rows from the DB, otherwise handleContacts sees no
 	// follows to undo and no Undo Follow activities go out.
 	if _, _, err := s.mergeAndPublishKind3(ctx, nil, apKeysToRemove); err != nil {
 		slog.Error("wipe-follows: failed to publish kind-3", "error", err)

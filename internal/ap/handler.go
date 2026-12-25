@@ -17,8 +17,8 @@ import (
 	"github.com/klppl/klistr/internal/bridge"
 )
 
-// APHandler handles incoming ActivityPub activities and converts them to Nostr events.
-type APHandler struct {
+// Handler handles incoming ActivityPub activities and converts them to Nostr events.
+type Handler struct {
 	LocalDomain   string
 	LocalActorURL string // full URL of the local AP actor
 	Signer        interface {
@@ -48,7 +48,7 @@ type APHandler struct {
 }
 
 // HandleActivity processes an incoming ActivityPub activity.
-func (h *APHandler) HandleActivity(ctx context.Context, raw json.RawMessage) error {
+func (h *Handler) HandleActivity(ctx context.Context, raw json.RawMessage) error {
 	var activity IncomingActivity
 	if err := json.Unmarshal(raw, &activity); err != nil {
 		return fmt.Errorf("unmarshal activity: %w", err)
@@ -95,7 +95,7 @@ func (h *APHandler) HandleActivity(ctx context.Context, raw json.RawMessage) err
 	}
 }
 
-func (h *APHandler) handleFollow(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleFollow(ctx context.Context, activity IncomingActivity) error {
 	// The object of a Follow is the actor being followed.
 	var followedID string
 	if err := json.Unmarshal(activity.Object, &followedID); err != nil {
@@ -138,7 +138,7 @@ func (h *APHandler) handleFollow(ctx context.Context, activity IncomingActivity)
 	return nil
 }
 
-func (h *APHandler) handleCreate(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleCreate(ctx context.Context, activity IncomingActivity) error {
 	// Parse the embedded object.
 	var objMap map[string]any
 	if err := json.Unmarshal(activity.Object, &objMap); err != nil {
@@ -232,7 +232,7 @@ func (h *APHandler) handleCreate(ctx context.Context, activity IncomingActivity)
 // bridgeDirectNote converts an AP Note that was directly addressed to the local
 // actor (a DM) into a NIP-04 encrypted self-DM so the user is notified without
 // the content being published as a public Nostr event.
-func (h *APHandler) bridgeDirectNote(ctx context.Context, note *Note, actorURL string) error {
+func (h *Handler) bridgeDirectNote(ctx context.Context, note *Note, actorURL string) error {
 	// Best-effort: resolve actor handle for a human-readable prefix.
 	handle := actorURL
 	if actor, err := FetchActor(ctx, actorURL); err == nil && actor != nil && actor.PreferredUsername != "" {
@@ -252,7 +252,7 @@ func (h *APHandler) bridgeDirectNote(ctx context.Context, note *Note, actorURL s
 	return h.Publisher.Publish(ctx, event)
 }
 
-func (h *APHandler) handleAnnounce(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleAnnounce(ctx context.Context, activity IncomingActivity) error {
 	if !isPublic(activity) {
 		return nil
 	}
@@ -298,7 +298,7 @@ func (h *APHandler) handleAnnounce(ctx context.Context, activity IncomingActivit
 	return h.Publisher.Publish(ctx, event)
 }
 
-func (h *APHandler) handleUpdate(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleUpdate(ctx context.Context, activity IncomingActivity) error {
 	var objMap map[string]any
 	if err := json.Unmarshal(activity.Object, &objMap); err != nil {
 		return fmt.Errorf("parse update object: %w", err)
@@ -361,18 +361,18 @@ func (h *APHandler) handleUpdate(ctx context.Context, activity IncomingActivity)
 	return h.Publisher.Publish(ctx, event)
 }
 
-func (h *APHandler) handleLike(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleLike(ctx context.Context, activity IncomingActivity) error {
 	return h.handleReaction(ctx, activity, "+", "like")
 }
 
-func (h *APHandler) handleEmojiReact(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleEmojiReact(ctx context.Context, activity IncomingActivity) error {
 	return h.handleReaction(ctx, activity, activity.Content, "emoji react")
 }
 
 // handleReaction bridges a Like or EmojiReact activity to a Nostr kind-7
 // reaction with the given content ("+" for a like, the emoji otherwise).
 // label names the activity type in errors and logs.
-func (h *APHandler) handleReaction(ctx context.Context, activity IncomingActivity, content, label string) error {
+func (h *Handler) handleReaction(ctx context.Context, activity IncomingActivity, content, label string) error {
 	if !isPublic(activity) {
 		return nil
 	}
@@ -421,7 +421,7 @@ func (h *APHandler) handleReaction(ctx context.Context, activity IncomingActivit
 	return nil
 }
 
-func (h *APHandler) handleDelete(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleDelete(ctx context.Context, activity IncomingActivity) error {
 	var objectID string
 	if err := json.Unmarshal(activity.Object, &objectID); err != nil {
 		// Object may be a Tombstone: {"type": "Tombstone", "id": "https://..."}
@@ -444,7 +444,7 @@ func (h *APHandler) handleDelete(ctx context.Context, activity IncomingActivity)
 	// Evict the mapping before publishing so subsequent idempotency checks
 	// for the same AP ID don't find a stale cache hit.
 	if err := h.Store.DeleteObject(objectID, nostrID); err != nil {
-		slog.Warn("handleDelete: failed to remove object mapping", "apID", objectID, "error", err)
+		slog.Warn("handleDelete: failed to remove object mapping", "ap_id", objectID, "error", err)
 	}
 
 	event := &nostr.Event{
@@ -463,7 +463,7 @@ func (h *APHandler) handleDelete(ctx context.Context, activity IncomingActivity)
 	return h.Publisher.Publish(ctx, event)
 }
 
-func (h *APHandler) handleUndo(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleUndo(ctx context.Context, activity IncomingActivity) error {
 	// Parse the undone activity.
 	var inner IncomingActivity
 	if err := json.Unmarshal(activity.Object, &inner); err != nil {
@@ -488,14 +488,14 @@ func (h *APHandler) handleUndo(ctx context.Context, activity IncomingActivity) e
 
 // signEvent signs a Nostr event. If the actorID matches the local AP actor,
 // it signs with the user's real key; otherwise it uses a derived key.
-func (h *APHandler) signEvent(event *nostr.Event, actorID string) error {
+func (h *Handler) signEvent(event *nostr.Event, actorID string) error {
 	if actorID == h.LocalActorURL {
 		return h.Signer.SignAsUser(event)
 	}
 	return h.Signer.Sign(event, actorID)
 }
 
-func (h *APHandler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, error) {
+func (h *Handler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, error) {
 	// Convert AP Note content (HTML) to plain text.
 	content := htmlToText(note.Content)
 
@@ -595,7 +595,7 @@ func (h *APHandler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, 
 			// Parent is unresolvable even after the pre-fetch in handleCreate.
 			// Drop the reply rather than publishing it without thread context,
 			// which would make it appear as a top-level post in the main feed.
-			slog.Debug("dropping reply: parent not resolvable", "inReplyTo", note.InReplyTo, "note", note.ID)
+			slog.Debug("dropping reply: parent not resolvable", "in_reply_to", note.InReplyTo, "note", note.ID)
 			return nil, nil
 		}
 	}
@@ -740,7 +740,7 @@ func (h *APHandler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, 
 // directly from the URL — no DB lookup needed, and crucially this works even
 // for events that were never explicitly stored (e.g. outbound Nostr posts).
 // For remote objects it falls back to the DB.
-func (h *APHandler) resolveNostrID(apObjectID string) (string, bool) {
+func (h *Handler) resolveNostrID(apObjectID string) (string, bool) {
 	localPrefix := strings.TrimRight(h.LocalDomain, "/") + "/objects/"
 	if strings.HasPrefix(apObjectID, localPrefix) {
 		return strings.TrimPrefix(apObjectID, localPrefix), true
@@ -751,7 +751,7 @@ func (h *APHandler) resolveNostrID(apObjectID string) (string, bool) {
 // pubkeyForActor returns the Nostr public key for an AP actor URL: the local
 // user's real key when the actor is the local actor, otherwise the deterministic
 // derived key. Returns "" when the actor URL is empty or derivation fails.
-func (h *APHandler) pubkeyForActor(actorURL string) string {
+func (h *Handler) pubkeyForActor(actorURL string) string {
 	if actorURL == "" {
 		return ""
 	}
@@ -766,7 +766,7 @@ func (h *APHandler) pubkeyForActor(actorURL string) string {
 }
 
 // questionToEvent converts an AP Question (poll) to a Nostr kind-1068 poll event (NIP-69).
-func (h *APHandler) questionToEvent(note *Note) (*nostr.Event, error) {
+func (h *Handler) questionToEvent(note *Note) (*nostr.Event, error) {
 	// Use HTML content as the question text; fall back to Name for servers that
 	// put the question in the name field instead of content.
 	content := htmlToText(note.Content)
@@ -823,7 +823,7 @@ func (h *APHandler) questionToEvent(note *Note) (*nostr.Event, error) {
 // articleToEvent converts an AP Article or Page to a Nostr kind-30023 event.
 // The AP object URL is used as the `d` tag identifier so that subsequent
 // updates (via AP Update activity) replace the same addressable event on relays.
-func (h *APHandler) articleToEvent(note *Note) (*nostr.Event, error) {
+func (h *Handler) articleToEvent(note *Note) (*nostr.Event, error) {
 	content := htmlToText(note.Content)
 
 	tags := nostr.Tags{
@@ -882,7 +882,7 @@ func (h *APHandler) articleToEvent(note *Note) (*nostr.Event, error) {
 	return event, nil
 }
 
-func (h *APHandler) fetchAndCacheActor(ctx context.Context, actorID string) {
+func (h *Handler) fetchAndCacheActor(ctx context.Context, actorID string) {
 	actor, err := FetchActor(ctx, actorID)
 	if err != nil {
 		return
@@ -907,7 +907,7 @@ func (h *APHandler) fetchAndCacheActor(ctx context.Context, actorID string) {
 // maliciously cyclic) reply chain cannot trigger unbounded fetches.
 const maxBridgeDepth = 10
 
-func (h *APHandler) fetchAndCacheObject(ctx context.Context, objectID string) {
+func (h *Handler) fetchAndCacheObject(ctx context.Context, objectID string) {
 	h.ensureObjectBridged(ctx, objectID, 0)
 }
 
@@ -919,7 +919,7 @@ func (h *APHandler) fetchAndCacheObject(ctx context.Context, objectID string) {
 // and noteToEvent can attach proper reply tags instead of dropping the note.
 // Without this, a reply whose parent is itself an unbridged reply would cascade
 // into the parent being dropped, and the original reply along with it.
-func (h *APHandler) ensureObjectBridged(ctx context.Context, objectID string, depth int) (string, bool) {
+func (h *Handler) ensureObjectBridged(ctx context.Context, objectID string, depth int) (string, bool) {
 	// Already known (local object or previously stored mapping): nothing to do.
 	if id, ok := h.resolveNostrID(objectID); ok {
 		return id, true
@@ -967,7 +967,7 @@ func (h *APHandler) ensureObjectBridged(ctx context.Context, objectID string, de
 	return event.ID, true
 }
 
-func (h *APHandler) handleAccept(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleAccept(ctx context.Context, activity IncomingActivity) error {
 	followActor, followObject, err := parseFollowFromObject(activity.Object)
 	if err != nil {
 		return nil // Ignore malformed or string-only Accept objects
@@ -980,7 +980,7 @@ func (h *APHandler) handleAccept(ctx context.Context, activity IncomingActivity)
 	return nil
 }
 
-func (h *APHandler) handleReject(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleReject(ctx context.Context, activity IncomingActivity) error {
 	followActor, followObject, err := parseFollowFromObject(activity.Object)
 	if err != nil {
 		return nil // Ignore malformed or string-only Reject objects
@@ -1011,7 +1011,7 @@ func (h *APHandler) handleReject(ctx context.Context, activity IncomingActivity)
 // migrated to a new server. If klistr follows the old actor, it automatically
 // updates the follow record, sends the AP handshake (Undo + Follow), and
 // notifies the local user via a NIP-04 DM.
-func (h *APHandler) handleMove(ctx context.Context, activity IncomingActivity) error {
+func (h *Handler) handleMove(ctx context.Context, activity IncomingActivity) error {
 	if len(activity.Target) == 0 {
 		return nil // malformed Move: no target
 	}
@@ -1094,7 +1094,7 @@ func parseFollowFromObject(raw json.RawMessage) (followActor, followObject strin
 // notification in logs; build produces the message and may fetch remote actors
 // with the given context. Run it in its own goroutine: it uses a fresh timeout
 // so the inbox request that triggered it can return immediately.
-func (h *APHandler) notifySelf(kind string, build func(ctx context.Context) string) {
+func (h *Handler) notifySelf(kind string, build func(ctx context.Context) string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1110,7 +1110,7 @@ func (h *APHandler) notifySelf(kind string, build func(ctx context.Context) stri
 
 // actorHandle returns a human-readable "@user@domain" handle for an actor URL,
 // falling back to the URL itself when the actor cannot be fetched.
-func (h *APHandler) actorHandle(ctx context.Context, actorURL string) string {
+func (h *Handler) actorHandle(ctx context.Context, actorURL string) string {
 	actor, err := FetchActor(ctx, actorURL)
 	if err != nil || actor == nil || actor.PreferredUsername == "" {
 		return actorURL
@@ -1128,7 +1128,7 @@ func (h *APHandler) actorHandle(ctx context.Context, actorURL string) string {
 //   - "direct"    — addressed directly to the local actor (DM), but not public
 //   - "followers" — everything else (followers-only, unlisted); we received
 //     it in our inbox so we are a valid audience
-func (h *APHandler) postVisibility(activity IncomingActivity) string {
+func (h *Handler) postVisibility(activity IncomingActivity) string {
 	for _, r := range activity.To {
 		if r == PublicURI {
 			return "public"

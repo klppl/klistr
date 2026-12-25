@@ -365,7 +365,7 @@ func VerifySignature(req *http.Request) (string, error) {
 			// Actor has been deleted; we cannot verify the signature.
 			// Return ErrActorGone so the caller can decide whether the
 			// activity type (only "Delete") permits accepting it unsigned.
-			slog.Debug("actor gone, deferring accept decision to caller", "keyId", keyID)
+			slog.Debug("actor gone, deferring accept decision to caller", "key_id", keyID)
 			return keyID, ErrActorGone
 		}
 		return "", fmt.Errorf("fetch actor for key %s: %w", keyID, err)

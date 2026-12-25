@@ -362,7 +362,7 @@ func (s *Server) mergeAndPublishKind3(ctx context.Context, addPubkeys, removePub
 }
 
 // resolveFollowHandle WebFingers a handle, derives its Nostr pubkey, and stores
-// the actor_key mapping so that handleKind3 can later resolve it when the
+// the actor_key mapping so that handleContacts can later resolve it when the
 // published kind-3 event is picked up by the relay subscription.
 func (s *Server) resolveFollowHandle(ctx context.Context, handle string) importResult {
 	res := importResult{Handle: handle}
@@ -389,7 +389,7 @@ func (s *Server) resolveFollowHandle(ctx context.Context, handle string) importR
 	}
 
 	// Must store the actor_key mapping before publishing the kind-3 so that
-	// handleKind3 (triggered when the relay echoes the event back) can resolve
+	// handleContacts (triggered when the relay echoes the event back) can resolve
 	// this pubkey to an AP actor URL and send the ActivityPub Follow activity.
 	if err := s.actorKeyStore.StoreActorKey(pubkey, actorURL); err != nil {
 		slog.Warn("import following: failed to store actor key", "handle", handle, "error", err)

@@ -291,7 +291,7 @@ func main() {
 	}
 
 	// ─── AP Handler (incoming ActivityPub → Nostr) ────────────────────────────
-	apHandler := &ap.APHandler{
+	apHandler := &ap.Handler{
 		LocalDomain:       cfg.LocalDomain,
 		LocalActorURL:     localActorURL,
 		Signer:            signer,

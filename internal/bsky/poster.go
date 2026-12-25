@@ -122,9 +122,9 @@ func (p *Poster) deleteBridged(ctx context.Context, event *nostr.Event) error {
 		if collection == "" || rkey == "" {
 			continue
 		}
-		slog.Info("bsky: deleting bridged post", "nostrID", deletedID, "atURI", atURI)
+		slog.Info("bsky: deleting bridged post", "nostr_id", deletedID, "at_uri", atURI)
 		if err := p.Client.DeleteRecord(ctx, p.Client.DID(), collection, rkey); err != nil {
-			slog.Warn("bsky: delete record failed", "atURI", atURI, "error", err)
+			slog.Warn("bsky: delete record failed", "at_uri", atURI, "error", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -134,7 +134,7 @@ func (p *Poster) deleteBridged(ctx context.Context, event *nostr.Event) error {
 		// longer blocks a potential re-post of the same Nostr event ID, and
 		// so a retry doesn't re-issue an already-successful delete.
 		if err := p.Store.DeleteObject(atURI, deletedID); err != nil {
-			slog.Warn("bsky: failed to remove object mapping", "atURI", atURI, "error", err)
+			slog.Warn("bsky: failed to remove object mapping", "at_uri", atURI, "error", err)
 		}
 	}
 	return firstErr
@@ -184,7 +184,7 @@ func (p *Poster) resolveAndCreateLikeOrRepost(ctx context.Context, event *nostr.
 		return err
 	}
 
-	slog.Info("bsky: created record", "nostrID", event.ID, "atURI", resp.URI)
+	slog.Info("bsky: created record", "nostr_id", event.ID, "at_uri", resp.URI)
 	p.Store.AddObject(resp.URI, event.ID)
 	return nil
 }
@@ -245,7 +245,7 @@ func (p *Poster) postNote(ctx context.Context, event *nostr.Event) error {
 		return err
 	}
 
-	slog.Info("bsky: posted note", "nostrID", event.ID, "atURI", resp.URI)
+	slog.Info("bsky: posted note", "nostr_id", event.ID, "at_uri", resp.URI)
 	return p.Store.AddObject(resp.URI, event.ID)
 }
 

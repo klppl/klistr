@@ -76,7 +76,7 @@ func (s *Server) handleAddRelay(w http.ResponseWriter, r *http.Request) {
 		slog.Info("relay added via admin", "relay", url)
 		s.auditLog("relay_added", url)
 	}
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"added":   added,
 		"url":     url,
 		"message": map[bool]string{true: "relay added", false: "relay already configured"}[added],
@@ -93,7 +93,7 @@ func (s *Server) handleRemoveRelay(w http.ResponseWriter, r *http.Request) {
 		slog.Info("relay removed via admin", "relay", url)
 		s.auditLog("relay_removed", url)
 	}
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"removed": removed,
 		"url":     url,
 		"message": map[bool]string{true: "relay removed", false: "relay not found"}[removed],
@@ -109,7 +109,7 @@ func (s *Server) handleTestRelay(w http.ResponseWriter, r *http.Request) {
 	err := s.relayManager.TestRelay(r.Context(), url)
 	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		jsonResponse(w, map[string]interface{}{
+		jsonResponse(w, map[string]any{
 			"ok":      false,
 			"url":     url,
 			"error":   err.Error(),
@@ -117,7 +117,7 @@ func (s *Server) handleTestRelay(w http.ResponseWriter, r *http.Request) {
 		}, http.StatusOK)
 		return
 	}
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"ok":      true,
 		"url":     url,
 		"latency": latencyMs,
@@ -134,5 +134,5 @@ func (s *Server) handleResetRelayCircuit(w http.ResponseWriter, r *http.Request)
 		slog.Warn("relay circuit reset: failed to retry dead letters", "relay", url, "error", err)
 	}
 	s.auditLog("relay_circuit_reset", fmt.Sprintf("%s (retried %d dead letters)", url, retried))
-	jsonResponse(w, map[string]interface{}{"ok": true, "url": url, "retried": retried}, http.StatusOK)
+	jsonResponse(w, map[string]any{"ok": true, "url": url, "retried": retried}, http.StatusOK)
 }

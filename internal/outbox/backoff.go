@@ -5,12 +5,12 @@ import "time"
 // defaultSchedule defines the delay before each retry attempt.
 // Index 0 = attempt 1 (immediate), index 5 = attempt 6 (1 hour).
 var defaultSchedule = []time.Duration{
-	0,                  // attempt 1: immediate
-	5 * time.Second,    // attempt 2
-	30 * time.Second,   // attempt 3
-	2 * time.Minute,    // attempt 4
-	10 * time.Minute,   // attempt 5
-	1 * time.Hour,      // attempt 6
+	0,                // attempt 1: immediate
+	5 * time.Second,  // attempt 2
+	30 * time.Second, // attempt 3
+	2 * time.Minute,  // attempt 4
+	10 * time.Minute, // attempt 5
+	1 * time.Hour,    // attempt 6
 }
 
 // DefaultBackoff returns the delay before the given attempt number (1-based).

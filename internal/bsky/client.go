@@ -192,7 +192,7 @@ func (c *Client) FollowActor(ctx context.Context, did string) (string, error) {
 	req := CreateRecordRequest{
 		Repo:       c.DID(),
 		Collection: "app.bsky.graph.follow",
-		Record: map[string]interface{}{
+		Record: map[string]any{
 			"$type":     "app.bsky.graph.follow",
 			"subject":   did,
 			"createdAt": time.Now().UTC().Format(time.RFC3339),
@@ -318,7 +318,7 @@ func isAuthError(err error) bool {
 
 // authedPost performs an authenticated XRPC POST, re-authenticating on auth
 // errors and backing off on rate-limit responses.
-func (c *Client) authedPost(ctx context.Context, method string, body, out interface{}) error {
+func (c *Client) authedPost(ctx context.Context, method string, body, out any) error {
 	// Capture the token in use before the request so singleAuthenticate can
 	// detect whether another goroutine has already refreshed it.
 	staleToken := c.currentToken()
@@ -349,7 +349,7 @@ func (c *Client) authedPost(ctx context.Context, method string, body, out interf
 
 // authedGet performs an authenticated XRPC GET, re-authenticating on auth
 // errors and backing off on rate-limit responses.
-func (c *Client) authedGet(ctx context.Context, method string, params url.Values, out interface{}) error {
+func (c *Client) authedGet(ctx context.Context, method string, params url.Values, out any) error {
 	// Capture the token in use before the request so singleAuthenticate can
 	// detect whether another goroutine has already refreshed it.
 	staleToken := c.currentToken()
@@ -380,17 +380,17 @@ func (c *Client) authedGet(ctx context.Context, method string, params url.Values
 
 // xrpcPost sends a POST to the XRPC endpoint without auth headers.
 // Used only for createSession itself.
-func (c *Client) xrpcPost(ctx context.Context, method string, body, out interface{}) error {
+func (c *Client) xrpcPost(ctx context.Context, method string, body, out any) error {
 	return c.doPost(ctx, method, body, out, "")
 }
 
 // xrpcPostWithAuth sends an authenticated POST.
-func (c *Client) xrpcPostWithAuth(ctx context.Context, method string, body, out interface{}) error {
+func (c *Client) xrpcPostWithAuth(ctx context.Context, method string, body, out any) error {
 	return c.doPost(ctx, method, body, out, c.authHeader())
 }
 
 // xrpcGetWithAuth sends an authenticated GET.
-func (c *Client) xrpcGetWithAuth(ctx context.Context, method string, params url.Values, out interface{}) error {
+func (c *Client) xrpcGetWithAuth(ctx context.Context, method string, params url.Values, out any) error {
 	rawURL := c.PDSURL + "/xrpc/" + method
 	if len(params) > 0 {
 		rawURL += "?" + params.Encode()
@@ -409,7 +409,7 @@ func (c *Client) xrpcGetWithAuth(ctx context.Context, method string, params url.
 	return c.doRequest(req, out)
 }
 
-func (c *Client) doPost(ctx context.Context, method string, body interface{}, out interface{}, authHeader string) error {
+func (c *Client) doPost(ctx context.Context, method string, body any, out any, authHeader string) error {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal request: %w", err)
@@ -462,7 +462,7 @@ func (c *Client) updateRateLimit(resp *http.Response, method string) {
 	}
 }
 
-func (c *Client) doRequest(req *http.Request, out interface{}) error {
+func (c *Client) doRequest(req *http.Request, out any) error {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("http %s %s: %w", req.Method, req.URL.Path, err)

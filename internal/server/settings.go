@@ -32,12 +32,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		ShowSourceLink:    s.showSourceLink.Load(),
 		AutoAcceptFollows: s.autoAcceptFollows.Load(),
 		DisplayName:       s.cfg.NostrDisplayName,
-		Summary:         s.cfg.NostrSummary,
-		Picture:         s.cfg.NostrPicture,
-		Banner:          s.cfg.NostrBanner,
-		ExternalBaseURL: s.cfg.ExternalBaseURL,
-		ZapPubkey:       s.cfg.ZapPubkey,
-		ZapSplit:        s.cfg.ZapSplit,
+		Summary:           s.cfg.NostrSummary,
+		Picture:           s.cfg.NostrPicture,
+		Banner:            s.cfg.NostrBanner,
+		ExternalBaseURL:   s.cfg.ExternalBaseURL,
+		ZapPubkey:         s.cfg.ZapPubkey,
+		ZapSplit:          s.cfg.ZapSplit,
 	}, http.StatusOK)
 }
 
@@ -53,12 +53,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		ShowSourceLink    *bool    `json:"show_source_link"`
 		AutoAcceptFollows *bool    `json:"auto_accept_follows"`
 		DisplayName       *string  `json:"display_name"`
-		Summary         *string  `json:"summary"`
-		Picture         *string  `json:"picture"`
-		Banner          *string  `json:"banner"`
-		ExternalBaseURL *string  `json:"external_base_url"`
-		ZapPubkey       *string  `json:"zap_pubkey"`
-		ZapSplit        *float64 `json:"zap_split"`
+		Summary           *string  `json:"summary"`
+		Picture           *string  `json:"picture"`
+		Banner            *string  `json:"banner"`
+		ExternalBaseURL   *string  `json:"external_base_url"`
+		ZapPubkey         *string  `json:"zap_pubkey"`
+		ZapSplit          *float64 `json:"zap_split"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -160,7 +160,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if len(failed) > 0 {
 		// Report partial success: 207 Multi-Status. Body includes the failed
 		// fields plus the post-update settings snapshot so the UI can refresh.
-		jsonResponse(w, map[string]interface{}{
+		jsonResponse(w, map[string]any{
 			"failed_fields": failed,
 			"settings": settingsResponse{
 				ShowSourceLink:    s.showSourceLink.Load(),

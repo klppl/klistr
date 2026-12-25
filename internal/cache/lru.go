@@ -12,10 +12,10 @@ import (
 // LRU is a thread-safe least-recently-used cache with a hard entry cap.
 // Zero value is not usable — construct with New.
 type LRU[K comparable, V any] struct {
-	mu      sync.Mutex
-	cap     int
-	items   map[K]*list.Element
-	order   *list.List // front = most recently used; back = least
+	mu    sync.Mutex
+	cap   int
+	items map[K]*list.Element
+	order *list.List // front = most recently used; back = least
 }
 
 type entry[K comparable, V any] struct {

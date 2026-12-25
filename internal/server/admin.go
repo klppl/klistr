@@ -92,7 +92,7 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"bsky_enabled":        s.cfg.BskyEnabled(),
 		"fediverse_followers": stats.FollowerCount,
 		"bsky_followers":      stats.BskyFollowerCount,
@@ -167,7 +167,7 @@ func (s *Server) handleAdminFollowers(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"fediverse":       fedItems,
 		"bluesky":         bskyItems,
 		"total_fediverse": len(fedItems),

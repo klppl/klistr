@@ -15,12 +15,12 @@ import (
 )
 
 const (
-	maxGraphemes   = 300
-	feedPostType   = "app.bsky.feed.post"
-	likeType       = "app.bsky.feed.like"
-	repostType     = "app.bsky.feed.repost"
-	facetLinkType  = "app.bsky.richtext.facet#link"
-	facetTagType   = "app.bsky.richtext.facet#tag"
+	maxGraphemes  = 300
+	feedPostType  = "app.bsky.feed.post"
+	likeType      = "app.bsky.feed.like"
+	repostType    = "app.bsky.feed.repost"
+	facetLinkType = "app.bsky.richtext.facet#link"
+	facetTagType  = "app.bsky.richtext.facet#tag"
 )
 
 var (
@@ -289,18 +289,18 @@ func extractReplyRefs(n *Notification) (parentURI, rootURI string) {
 	if n.Record == nil {
 		return
 	}
-	m, ok := n.Record.(map[string]interface{})
+	m, ok := n.Record.(map[string]any)
 	if !ok {
 		return
 	}
-	reply, ok := m["reply"].(map[string]interface{})
+	reply, ok := m["reply"].(map[string]any)
 	if !ok {
 		return
 	}
-	if parent, ok := reply["parent"].(map[string]interface{}); ok {
+	if parent, ok := reply["parent"].(map[string]any); ok {
 		parentURI, _ = parent["uri"].(string)
 	}
-	if root, ok := reply["root"].(map[string]interface{}); ok {
+	if root, ok := reply["root"].(map[string]any); ok {
 		rootURI, _ = root["uri"].(string)
 	}
 	return
@@ -311,7 +311,7 @@ func extractReplyRefs(n *Notification) (parentURI, rootURI string) {
 // URIs that only appear in rich-text facets (anchor-text links) or in an
 // external embed (link card) but are absent from the plain text. This ensures
 // that "click here → https://…" style links are not silently dropped.
-func extractContentFromRecord(record map[string]interface{}) string {
+func extractContentFromRecord(record map[string]any) string {
 	if record == nil {
 		return ""
 	}
@@ -329,18 +329,18 @@ func extractContentFromRecord(record map[string]interface{}) string {
 	}
 
 	// Rich-text facet links (anchor text whose URL is only in the facets).
-	if facets, ok := record["facets"].([]interface{}); ok {
+	if facets, ok := record["facets"].([]any); ok {
 		for _, f := range facets {
-			facet, ok := f.(map[string]interface{})
+			facet, ok := f.(map[string]any)
 			if !ok {
 				continue
 			}
-			features, ok := facet["features"].([]interface{})
+			features, ok := facet["features"].([]any)
 			if !ok {
 				continue
 			}
 			for _, feat := range features {
-				feature, ok := feat.(map[string]interface{})
+				feature, ok := feat.(map[string]any)
 				if !ok {
 					continue
 				}
@@ -353,9 +353,9 @@ func extractContentFromRecord(record map[string]interface{}) string {
 	}
 
 	// External embed / link card.
-	if embed, ok := record["embed"].(map[string]interface{}); ok {
+	if embed, ok := record["embed"].(map[string]any); ok {
 		if embedType, _ := embed["$type"].(string); embedType == "app.bsky.embed.external" {
-			if ext, ok := embed["external"].(map[string]interface{}); ok {
+			if ext, ok := embed["external"].(map[string]any); ok {
 				uri, _ := ext["uri"].(string)
 				addLink(uri)
 			}
@@ -374,7 +374,7 @@ func extractNotifText(n *Notification) string {
 	if n.Record == nil {
 		return ""
 	}
-	m, ok := n.Record.(map[string]interface{})
+	m, ok := n.Record.(map[string]any)
 	if !ok {
 		return ""
 	}
@@ -397,11 +397,11 @@ func blobToCDNURL(authorDID, cid, mimeType string) string {
 // an app.bsky.embed.images or app.bsky.embed.video embed block. authorDID is
 // required to construct CDN blob URLs. Returns nil if the record has no
 // image/video embed.
-func extractImagesFromRecord(record map[string]interface{}, authorDID string) []bridge.ImageInfo {
+func extractImagesFromRecord(record map[string]any, authorDID string) []bridge.ImageInfo {
 	if record == nil || authorDID == "" {
 		return nil
 	}
-	embed, ok := record["embed"].(map[string]interface{})
+	embed, ok := record["embed"].(map[string]any)
 	if !ok {
 		return nil
 	}
@@ -409,22 +409,22 @@ func extractImagesFromRecord(record map[string]interface{}, authorDID string) []
 
 	switch embedType {
 	case "app.bsky.embed.images":
-		images, ok := embed["images"].([]interface{})
+		images, ok := embed["images"].([]any)
 		if !ok {
 			return nil
 		}
 
 		var result []bridge.ImageInfo
 		for _, img := range images {
-			image, ok := img.(map[string]interface{})
+			image, ok := img.(map[string]any)
 			if !ok {
 				continue
 			}
-			blob, ok := image["image"].(map[string]interface{})
+			blob, ok := image["image"].(map[string]any)
 			if !ok {
 				continue
 			}
-			ref, ok := blob["ref"].(map[string]interface{})
+			ref, ok := blob["ref"].(map[string]any)
 			if !ok {
 				continue
 			}
@@ -436,7 +436,7 @@ func extractImagesFromRecord(record map[string]interface{}, authorDID string) []
 			alt, _ := image["alt"].(string)
 
 			var width, height int
-			if ar, ok := image["aspectRatio"].(map[string]interface{}); ok {
+			if ar, ok := image["aspectRatio"].(map[string]any); ok {
 				if w, ok := ar["width"].(float64); ok {
 					width = int(w)
 				}
@@ -456,11 +456,11 @@ func extractImagesFromRecord(record map[string]interface{}, authorDID string) []
 		return result
 
 	case "app.bsky.embed.video":
-		video, ok := embed["video"].(map[string]interface{})
+		video, ok := embed["video"].(map[string]any)
 		if !ok {
 			return nil
 		}
-		ref, ok := video["ref"].(map[string]interface{})
+		ref, ok := video["ref"].(map[string]any)
 		if !ok {
 			return nil
 		}
@@ -475,7 +475,7 @@ func extractImagesFromRecord(record map[string]interface{}, authorDID string) []
 		alt, _ := embed["alt"].(string)
 
 		var width, height int
-		if ar, ok := embed["aspectRatio"].(map[string]interface{}); ok {
+		if ar, ok := embed["aspectRatio"].(map[string]any); ok {
 			if w, ok := ar["width"].(float64); ok {
 				width = int(w)
 			}
@@ -502,27 +502,27 @@ func extractImagesFromRecord(record map[string]interface{}, authorDID string) []
 
 // extractHashtagsFromRecord returns hashtag tag names from Bluesky richtext
 // facets (app.bsky.richtext.facet#tag). Duplicates are suppressed.
-func extractHashtagsFromRecord(record map[string]interface{}) []string {
+func extractHashtagsFromRecord(record map[string]any) []string {
 	if record == nil {
 		return nil
 	}
-	facets, ok := record["facets"].([]interface{})
+	facets, ok := record["facets"].([]any)
 	if !ok {
 		return nil
 	}
 	seen := make(map[string]bool)
 	var tags []string
 	for _, f := range facets {
-		facet, ok := f.(map[string]interface{})
+		facet, ok := f.(map[string]any)
 		if !ok {
 			continue
 		}
-		features, ok := facet["features"].([]interface{})
+		features, ok := facet["features"].([]any)
 		if !ok {
 			continue
 		}
 		for _, feat := range features {
-			feature, ok := feat.(map[string]interface{})
+			feature, ok := feat.(map[string]any)
 			if !ok {
 				continue
 			}
@@ -540,23 +540,23 @@ func extractHashtagsFromRecord(record map[string]interface{}) []string {
 
 // extractQuoteURI returns the AT URI of a quoted post from embed.record or
 // embed.recordWithMedia. Returns empty string if no quote embed is present.
-func extractQuoteURI(record map[string]interface{}) string {
+func extractQuoteURI(record map[string]any) string {
 	if record == nil {
 		return ""
 	}
-	embed, ok := record["embed"].(map[string]interface{})
+	embed, ok := record["embed"].(map[string]any)
 	if !ok {
 		return ""
 	}
 	switch embedType, _ := embed["$type"].(string); embedType {
 	case "app.bsky.embed.record":
-		if rec, ok := embed["record"].(map[string]interface{}); ok {
+		if rec, ok := embed["record"].(map[string]any); ok {
 			uri, _ := rec["uri"].(string)
 			return uri
 		}
 	case "app.bsky.embed.recordWithMedia":
-		if rec, ok := embed["record"].(map[string]interface{}); ok {
-			if inner, ok := rec["record"].(map[string]interface{}); ok {
+		if rec, ok := embed["record"].(map[string]any); ok {
+			if inner, ok := rec["record"].(map[string]any); ok {
 				uri, _ := inner["uri"].(string)
 				return uri
 			}

@@ -12,9 +12,9 @@ import (
 
 // KeyPair holds the RSA key pair used for ActivityPub HTTP signatures.
 type KeyPair struct {
-	Private    *rsa.PrivateKey
-	Public     *rsa.PublicKey
-	PublicPEM  string
+	Private   *rsa.PrivateKey
+	Public    *rsa.PublicKey
+	PublicPEM string
 }
 
 // LoadOrGenerateKeyPair loads an RSA key pair from PEM files, or generates

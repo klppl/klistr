@@ -63,7 +63,7 @@ func TestDeliverActivity_Permanent4xxWrapsErrPermanent(t *testing.T) {
 	inbox := fakeInbox(t, 401)
 	// Generate a throw-away RSA key for signing — we just need a valid signer;
 	// the test server doesn't verify.
-	err := DeliverActivity(context.Background(), inbox, map[string]interface{}{
+	err := DeliverActivity(context.Background(), inbox, map[string]any{
 		"@context": DefaultContext,
 		"type":     "Create",
 	}, "test#main-key", testPrivKey(t))
@@ -80,7 +80,7 @@ func TestDeliverActivity_Permanent4xxWrapsErrPermanent(t *testing.T) {
 
 func TestDeliverActivity_Retryable5xxNotPermanent(t *testing.T) {
 	inbox := fakeInbox(t, 503)
-	err := DeliverActivity(context.Background(), inbox, map[string]interface{}{
+	err := DeliverActivity(context.Background(), inbox, map[string]any{
 		"@context": DefaultContext,
 		"type":     "Create",
 	}, "test#main-key", testPrivKey(t))
@@ -94,7 +94,7 @@ func TestDeliverActivity_Retryable5xxNotPermanent(t *testing.T) {
 
 func TestDeliverActivity_429NotPermanent(t *testing.T) {
 	inbox := fakeInbox(t, 429)
-	err := DeliverActivity(context.Background(), inbox, map[string]interface{}{
+	err := DeliverActivity(context.Background(), inbox, map[string]any{
 		"@context": DefaultContext,
 		"type":     "Create",
 	}, "test#main-key", testPrivKey(t))

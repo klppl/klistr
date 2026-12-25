@@ -5,9 +5,9 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/nbd-wtf/go-nostr"
 	"github.com/klppl/klistr/internal/ap"
 	"github.com/klppl/klistr/internal/kvkeys"
+	"github.com/nbd-wtf/go-nostr"
 )
 
 // FollowStore is the subset of db.Store used by the kind-3 handler.
@@ -286,7 +286,7 @@ func (h *Handler) handleKind10000(ctx context.Context, event *nostr.Event) {
 			h.Federator.Federate(ctx, block)
 			apResolved = true
 		}
-		
+
 		bskyResolved := false
 		if h.BskyMuter != nil {
 			if did, ok := h.resolveBskyDID(pk); ok {

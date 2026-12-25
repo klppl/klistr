@@ -76,7 +76,7 @@ func SetObjectCacheTTL(d time.Duration) {
 }
 
 type cacheEntry struct {
-	obj     map[string]interface{}
+	obj     map[string]any
 	expires time.Time
 }
 
@@ -98,7 +98,7 @@ var wfCache = cache.New[string, wfCacheEntry](wfCacheSize) // lowercased handle 
 // same URL wait on instead of issuing their own.
 type fetchCall struct {
 	done chan struct{}
-	obj  map[string]interface{}
+	obj  map[string]any
 	err  error
 }
 
@@ -110,7 +110,7 @@ var (
 // FetchObject fetches an ActivityPub object from a remote URL.
 // Returns the raw JSON or an error. Results are cached, and concurrent calls
 // for the same URL share a single HTTP request.
-func FetchObject(ctx context.Context, rawURL string) (map[string]interface{}, error) {
+func FetchObject(ctx context.Context, rawURL string) (map[string]any, error) {
 	// Check cache first (skip if expired).
 	if entry, ok := objectCache.Get(rawURL); ok {
 		if time.Now().Before(entry.expires) {
@@ -148,7 +148,7 @@ func FetchObject(ctx context.Context, rawURL string) (map[string]interface{}, er
 }
 
 // fetchObject performs the HTTP GET for FetchObject and caches a success.
-func fetchObject(ctx context.Context, rawURL string) (map[string]interface{}, error) {
+func fetchObject(ctx context.Context, rawURL string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -169,7 +169,7 @@ func fetchObject(ctx context.Context, rawURL string) (map[string]interface{}, er
 		return nil, fmt.Errorf("fetch %s: HTTP %d", rawURL, resp.StatusCode)
 	}
 
-	var obj map[string]interface{}
+	var obj map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxObjectBytes)).Decode(&obj); err != nil {
 		return nil, fmt.Errorf("decode response from %s: %w", rawURL, err)
 	}
@@ -251,7 +251,7 @@ func WebFingerResolve(ctx context.Context, handle string) (string, error) {
 }
 
 // DeliverActivity sends an ActivityPub activity to a remote inbox using HTTP signatures.
-func DeliverActivity(ctx context.Context, inbox string, activity map[string]interface{}, keyID string, privKey *rsa.PrivateKey) error {
+func DeliverActivity(ctx context.Context, inbox string, activity map[string]any, keyID string, privKey *rsa.PrivateKey) error {
 	body, err := json.Marshal(activity)
 	if err != nil {
 		return fmt.Errorf("marshal activity: %w", err)
@@ -401,7 +401,7 @@ func parsePublicKeyPEM(pemStr string) (*rsa.PublicKey, error) {
 }
 
 // mapToActor extracts an Actor from a generic map.
-func mapToActor(m map[string]interface{}) *Actor {
+func mapToActor(m map[string]any) *Actor {
 	if m == nil {
 		return nil
 	}
@@ -419,7 +419,7 @@ func mapToActor(m map[string]interface{}) *Actor {
 	}
 
 	// Extract publicKey
-	if pk, ok := m["publicKey"].(map[string]interface{}); ok {
+	if pk, ok := m["publicKey"].(map[string]any); ok {
 		actor.PublicKey = &PublicKey{
 			ID:           getString(pk, "id"),
 			Owner:        getString(pk, "owner"),
@@ -428,14 +428,14 @@ func mapToActor(m map[string]interface{}) *Actor {
 	}
 
 	// Extract endpoints
-	if ep, ok := m["endpoints"].(map[string]interface{}); ok {
+	if ep, ok := m["endpoints"].(map[string]any); ok {
 		actor.Endpoints = &Endpoints{
 			SharedInbox: getString(ep, "sharedInbox"),
 		}
 	}
 
 	// Extract icon
-	if icon, ok := m["icon"].(map[string]interface{}); ok {
+	if icon, ok := m["icon"].(map[string]any); ok {
 		actor.Icon = &Image{
 			Type: getString(icon, "type"),
 			URL:  getString(icon, "url"),
@@ -446,7 +446,7 @@ func mapToActor(m map[string]interface{}) *Actor {
 }
 
 // mapToNote extracts a Note from a generic map.
-func mapToNote(m map[string]interface{}) *Note {
+func mapToNote(m map[string]any) *Note {
 	if m == nil {
 		return nil
 	}
@@ -469,7 +469,7 @@ func mapToNote(m map[string]interface{}) *Note {
 	switch v := m["to"].(type) {
 	case string:
 		note.To = append(note.To, v)
-	case []interface{}:
+	case []any:
 		for _, item := range v {
 			if s, ok := item.(string); ok {
 				note.To = append(note.To, s)
@@ -479,7 +479,7 @@ func mapToNote(m map[string]interface{}) *Note {
 	switch v := m["cc"].(type) {
 	case string:
 		note.CC = append(note.CC, v)
-	case []interface{}:
+	case []any:
 		for _, item := range v {
 			if s, ok := item.(string); ok {
 				note.CC = append(note.CC, s)
@@ -488,14 +488,14 @@ func mapToNote(m map[string]interface{}) *Note {
 	}
 
 	// Extract tag array (mentions, hashtags, emoji).
-	if tags, ok := m["tag"].([]interface{}); ok {
+	if tags, ok := m["tag"].([]any); ok {
 		note.Tag = tags
 	}
 
 	// Extract media attachments.
-	if atts, ok := m["attachment"].([]interface{}); ok {
+	if atts, ok := m["attachment"].([]any); ok {
 		for _, att := range atts {
-			a, ok := att.(map[string]interface{})
+			a, ok := att.(map[string]any)
 			if !ok {
 				continue
 			}
@@ -526,14 +526,14 @@ func mapToNote(m map[string]interface{}) *Note {
 }
 
 // extractQuestionOptions parses a oneOf/anyOf array from an AP Question map.
-func extractQuestionOptions(m map[string]interface{}, key string) []QuestionOption {
-	arr, ok := m[key].([]interface{})
+func extractQuestionOptions(m map[string]any, key string) []QuestionOption {
+	arr, ok := m[key].([]any)
 	if !ok {
 		return nil
 	}
 	opts := make([]QuestionOption, 0, len(arr))
 	for _, item := range arr {
-		opt, ok := item.(map[string]interface{})
+		opt, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
@@ -541,7 +541,7 @@ func extractQuestionOptions(m map[string]interface{}, key string) []QuestionOpti
 			Type: getString(opt, "type"),
 			Name: getString(opt, "name"),
 		}
-		if replies, ok := opt["replies"].(map[string]interface{}); ok {
+		if replies, ok := opt["replies"].(map[string]any); ok {
 			totalItems, _ := replies["totalItems"].(float64)
 			qo.Replies = &QuestionReplies{
 				Type:       getString(replies, "type"),
@@ -554,7 +554,7 @@ func extractQuestionOptions(m map[string]interface{}, key string) []QuestionOpti
 }
 
 // IsActor returns true if the object type is an actor type.
-func IsActor(obj map[string]interface{}) bool {
+func IsActor(obj map[string]any) bool {
 	t := getString(obj, "type")
 	switch t {
 	case "Person", "Service", "Application", "Group", "Organization":
@@ -574,7 +574,7 @@ func IsActorID(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
-func getString(m map[string]interface{}, key string) string {
+func getString(m map[string]any, key string) string {
 	if v, ok := m[key]; ok {
 		if s, ok := v.(string); ok {
 			return s

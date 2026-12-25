@@ -11,11 +11,11 @@ import (
 
 func TestNostrNoteToFeedPost(t *testing.T) {
 	tests := []struct {
-		name        string
-		content     string
-		wantText    string
-		wantFacets  int
-		wantTrunc   bool // expect truncation suffix
+		name       string
+		content    string
+		wantText   string
+		wantFacets int
+		wantTrunc  bool // expect truncation suffix
 	}{
 		{
 			name:       "simple text post",
@@ -90,10 +90,10 @@ func TestNostrNoteToFeedPost(t *testing.T) {
 
 func TestBuildFacets(t *testing.T) {
 	tests := []struct {
-		name       string
-		text       string
-		wantCount  int
-		wantTypes  []string // expected facet feature types in order
+		name      string
+		text      string
+		wantCount int
+		wantTypes []string // expected facet feature types in order
 	}{
 		{
 			name:      "no facets in plain text",
@@ -184,22 +184,22 @@ func TestBuildFacets_HashtagByteOffsets(t *testing.T) {
 func TestExtractContentFromRecord(t *testing.T) {
 	tests := []struct {
 		name   string
-		record map[string]interface{}
+		record map[string]any
 		want   string
 	}{
 		{
 			name:   "plain text record",
-			record: map[string]interface{}{"text": "Hello world"},
+			record: map[string]any{"text": "Hello world"},
 			want:   "Hello world",
 		},
 		{
 			name: "record with hidden facet link",
-			record: map[string]interface{}{
+			record: map[string]any{
 				"text": "Click here",
-				"facets": []interface{}{
-					map[string]interface{}{
-						"features": []interface{}{
-							map[string]interface{}{
+				"facets": []any{
+					map[string]any{
+						"features": []any{
+							map[string]any{
 								"$type": facetLinkType,
 								"uri":   "https://example.com/hidden",
 							},
@@ -211,11 +211,11 @@ func TestExtractContentFromRecord(t *testing.T) {
 		},
 		{
 			name: "record with external embed link",
-			record: map[string]interface{}{
+			record: map[string]any{
 				"text": "Check this out",
-				"embed": map[string]interface{}{
+				"embed": map[string]any{
 					"$type": "app.bsky.embed.external",
-					"external": map[string]interface{}{
+					"external": map[string]any{
 						"uri": "https://example.com/card",
 					},
 				},
@@ -224,7 +224,7 @@ func TestExtractContentFromRecord(t *testing.T) {
 		},
 		{
 			name:   "empty text",
-			record: map[string]interface{}{"text": ""},
+			record: map[string]any{"text": ""},
 			want:   "",
 		},
 		{
@@ -234,12 +234,12 @@ func TestExtractContentFromRecord(t *testing.T) {
 		},
 		{
 			name: "link already in text is not duplicated",
-			record: map[string]interface{}{
+			record: map[string]any{
 				"text": "Visit https://example.com",
-				"facets": []interface{}{
-					map[string]interface{}{
-						"features": []interface{}{
-							map[string]interface{}{
+				"facets": []any{
+					map[string]any{
+						"features": []any{
+							map[string]any{
 								"$type": facetLinkType,
 								"uri":   "https://example.com",
 							},

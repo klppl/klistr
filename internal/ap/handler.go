@@ -102,7 +102,7 @@ func (h *APHandler) handleFollow(ctx context.Context, activity IncomingActivity)
 		return fmt.Errorf("parse follow object: %w", err)
 	}
 
-	followObj := map[string]interface{}{
+	followObj := map[string]any{
 		"id":     activity.ID,
 		"type":   "Follow",
 		"actor":  activity.Actor,
@@ -140,7 +140,7 @@ func (h *APHandler) handleFollow(ctx context.Context, activity IncomingActivity)
 
 func (h *APHandler) handleCreate(ctx context.Context, activity IncomingActivity) error {
 	// Parse the embedded object.
-	var objMap map[string]interface{}
+	var objMap map[string]any
 	if err := json.Unmarshal(activity.Object, &objMap); err != nil {
 		return fmt.Errorf("parse create object: %w", err)
 	}
@@ -260,7 +260,7 @@ func (h *APHandler) handleAnnounce(ctx context.Context, activity IncomingActivit
 	var objectID string
 	if err := json.Unmarshal(activity.Object, &objectID); err != nil {
 		// Object might be embedded.
-		var objMap map[string]interface{}
+		var objMap map[string]any
 		if err2 := json.Unmarshal(activity.Object, &objMap); err2 != nil {
 			return fmt.Errorf("parse announce object: %w", err)
 		}
@@ -299,7 +299,7 @@ func (h *APHandler) handleAnnounce(ctx context.Context, activity IncomingActivit
 }
 
 func (h *APHandler) handleUpdate(ctx context.Context, activity IncomingActivity) error {
-	var objMap map[string]interface{}
+	var objMap map[string]any
 	if err := json.Unmarshal(activity.Object, &objMap); err != nil {
 		return fmt.Errorf("parse update object: %w", err)
 	}
@@ -425,7 +425,7 @@ func (h *APHandler) handleDelete(ctx context.Context, activity IncomingActivity)
 	var objectID string
 	if err := json.Unmarshal(activity.Object, &objectID); err != nil {
 		// Object may be a Tombstone: {"type": "Tombstone", "id": "https://..."}
-		var objMap map[string]interface{}
+		var objMap map[string]any
 		if err2 := json.Unmarshal(activity.Object, &objMap); err2 != nil {
 			return fmt.Errorf("parse delete object: %w", err)
 		}
@@ -503,7 +503,7 @@ func (h *APHandler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, 
 	mentionHrefs := make(map[string]bool)
 	var mentionPubkeys []string
 	for _, tag := range note.Tag {
-		m, ok := tag.(map[string]interface{})
+		m, ok := tag.(map[string]any)
 		if !ok {
 			continue
 		}
@@ -652,7 +652,7 @@ func (h *APHandler) noteToEvent(ctx context.Context, note *Note) (*nostr.Event, 
 	// Extract hashtags.
 	var hashtags []string
 	for _, tag := range note.Tag {
-		m, ok := tag.(map[string]interface{})
+		m, ok := tag.(map[string]any)
 		if !ok {
 			continue
 		}
@@ -848,7 +848,7 @@ func (h *APHandler) articleToEvent(note *Note) (*nostr.Event, error) {
 
 	// Hashtags from AP tags array.
 	for _, raw := range note.Tag {
-		m, ok := raw.(map[string]interface{})
+		m, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}

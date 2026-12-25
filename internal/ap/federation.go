@@ -121,7 +121,7 @@ func (f *Federator) hostLimiter(inbox string) *rate.Limiter {
 // Federate queues an activity for delivery to all relevant inboxes. It
 // resolves follower lists and actor inboxes, then enqueues one outbox item per
 // inbox; the outbox workers perform the signed HTTP POSTs.
-func (f *Federator) Federate(ctx context.Context, activity map[string]interface{}) {
+func (f *Federator) Federate(ctx context.Context, activity map[string]any) {
 	id, _ := activity["id"].(string)
 	activityType, _ := activity["type"].(string)
 
@@ -159,11 +159,11 @@ func (f *Federator) Federate(ctx context.Context, activity map[string]interface{
 
 // collectRecipients gathers all recipient IDs from the activity's to/cc fields,
 // expanding follower collections.
-func (f *Federator) collectRecipients(ctx context.Context, activity map[string]interface{}) map[string]struct{} {
+func (f *Federator) collectRecipients(ctx context.Context, activity map[string]any) map[string]struct{} {
 	recipients := make(map[string]struct{})
 
 	addList := func(key string) {
-		if list, ok := activity[key].([]interface{}); ok {
+		if list, ok := activity[key].([]any); ok {
 			for _, v := range list {
 				if s, ok := v.(string); ok {
 					recipients[s] = struct{}{}
@@ -332,9 +332,9 @@ func GetActorInbox(ctx context.Context, actorID string) (string, error) {
 }
 
 // ActivityToMap converts an Activity struct to a generic map for sending.
-func ActivityToMap(v interface{}) map[string]interface{} {
+func ActivityToMap(v any) map[string]any {
 	data, _ := json.Marshal(v)
-	m := make(map[string]interface{})
+	m := make(map[string]any)
 	_ = json.Unmarshal(data, &m)
 	m["@context"] = DefaultContext
 	return m

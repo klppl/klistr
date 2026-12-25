@@ -252,13 +252,13 @@ func ToLike(event *nostr.Event, tc *TransmuteContext) *Activity {
 }
 
 // ToEmojiReact converts a kind-7 emoji reaction to an AP EmojiReact.
-func ToEmojiReact(event *nostr.Event, tc *TransmuteContext) map[string]interface{} {
+func ToEmojiReact(event *nostr.Event, tc *TransmuteContext) map[string]any {
 	reactedID := findLastEventTag(event)
 	if reactedID == "" {
 		return nil
 	}
 
-	obj := map[string]interface{}{
+	obj := map[string]any{
 		"id":      tc.objectURL(event.ID),
 		"type":    "EmojiReact",
 		"actor":   tc.actorURL(event.PubKey),
@@ -282,7 +282,7 @@ func ToEmojiReact(event *nostr.Event, tc *TransmuteContext) map[string]interface
 // ToZap converts a kind-9735 zap receipt to an AP Zap activity.
 // The Zap type is present in DefaultContext via the mostr.pub namespace.
 // AP servers that do not recognise the type will silently discard the activity.
-func ToZap(event *nostr.Event, tc *TransmuteContext) map[string]interface{} {
+func ToZap(event *nostr.Event, tc *TransmuteContext) map[string]any {
 	// Zap receipts target a specific note via 'e' tag; skip profile-only zaps.
 	var reactedID string
 	for _, tag := range event.Tags {
@@ -336,7 +336,7 @@ func ToZap(event *nostr.Event, tc *TransmuteContext) map[string]interface{} {
 		}
 	}
 
-	act := map[string]interface{}{
+	act := map[string]any{
 		"@context": DefaultContext,
 		"id":       tc.objectURL(event.ID),
 		"type":     []string{"Zap", "Like"},
@@ -350,7 +350,7 @@ func ToZap(event *nostr.Event, tc *TransmuteContext) map[string]interface{} {
 		act["content"] = content
 	}
 	if amountMsats > 0 {
-		act["amount"] = map[string]interface{}{
+		act["amount"] = map[string]any{
 			"value":    amountMsats,
 			"currency": "millisatoshi",
 		}
@@ -417,7 +417,7 @@ func ToQuestion(event *nostr.Event, tc *TransmuteContext) *Note {
 // The returned *Note has Type="Article" and Name set to the article title.
 func ToArticle(event *nostr.Event, tc *TransmuteContext) *Note {
 	var title, summary, imageURL, publishedAt string
-	var hashtags []interface{}
+	var hashtags []any
 
 	var endTime string
 	for _, tag := range event.Tags {
@@ -580,8 +580,8 @@ func ToDelete(event *nostr.Event, tc *TransmuteContext) *Activity {
 }
 
 // BuildCreate wraps a Note in a Create activity.
-func BuildCreate(note *Note, localDomain string) map[string]interface{} {
-	return map[string]interface{}{
+func BuildCreate(note *Note, localDomain string) map[string]any {
+	return map[string]any{
 		"@context":  DefaultContext,
 		"id":        note.ID + "/activity",
 		"type":      "Create",
@@ -594,8 +594,8 @@ func BuildCreate(note *Note, localDomain string) map[string]interface{} {
 }
 
 // BuildUpdate wraps an Actor in an Update activity.
-func BuildUpdate(actor *Actor) map[string]interface{} {
-	return map[string]interface{}{
+func BuildUpdate(actor *Actor) map[string]any {
+	return map[string]any{
 		"@context":  DefaultContext,
 		"id":        actor.ID + "#update-" + fmt.Sprintf("%d", time.Now().Unix()),
 		"type":      "Update",
@@ -608,8 +608,8 @@ func BuildUpdate(actor *Actor) map[string]interface{} {
 }
 
 // BuildFollow creates an AP Follow activity.
-func BuildFollow(followerID, followedID string) map[string]interface{} {
-	return map[string]interface{}{
+func BuildFollow(followerID, followedID string) map[string]any {
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       followerID + "#follow-" + fmt.Sprintf("%d", time.Now().Unix()),
 		"type":     "Follow",
@@ -620,8 +620,8 @@ func BuildFollow(followerID, followedID string) map[string]interface{} {
 }
 
 // BuildUndoFollow creates an AP Undo(Follow) activity.
-func BuildUndoFollow(followerID, followedID string) map[string]interface{} {
-	return map[string]interface{}{
+func BuildUndoFollow(followerID, followedID string) map[string]any {
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       followerID + "#unfollow-" + fmt.Sprintf("%d", time.Now().Unix()),
 		"type":     "Undo",
@@ -632,8 +632,8 @@ func BuildUndoFollow(followerID, followedID string) map[string]interface{} {
 }
 
 // BuildAccept creates an AP Accept activity for a Follow.
-func BuildAccept(followActivity map[string]interface{}, localActorID string, followerID string) map[string]interface{} {
-	return map[string]interface{}{
+func BuildAccept(followActivity map[string]any, localActorID string, followerID string) map[string]any {
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       localActorID + "#accept-" + fmt.Sprintf("%d", time.Now().Unix()),
 		"type":     "Accept",
@@ -644,8 +644,8 @@ func BuildAccept(followActivity map[string]interface{}, localActorID string, fol
 }
 
 // BuildReject creates an AP Reject activity for a Follow.
-func BuildReject(followActivity map[string]interface{}, localActorID string, followerID string) map[string]interface{} {
-	return map[string]interface{}{
+func BuildReject(followActivity map[string]any, localActorID string, followerID string) map[string]any {
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       localActorID + "#reject-" + fmt.Sprintf("%d", time.Now().Unix()),
 		"type":     "Reject",
@@ -656,9 +656,9 @@ func BuildReject(followActivity map[string]interface{}, localActorID string, fol
 }
 
 // ToBlock creates an AP Block activity targeting the given actor URL.
-func ToBlock(actorURL string, tc *TransmuteContext) map[string]interface{} {
+func ToBlock(actorURL string, tc *TransmuteContext) map[string]any {
 	id := tc.LocalActorURL + "#block-" + url.PathEscape(actorURL)
-	return map[string]interface{}{
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       id,
 		"type":     "Block",
@@ -668,9 +668,9 @@ func ToBlock(actorURL string, tc *TransmuteContext) map[string]interface{} {
 }
 
 // BuildUndoBlock creates an AP Undo(Block) activity for the given actor URL.
-func BuildUndoBlock(actorURL string, tc *TransmuteContext) map[string]interface{} {
+func BuildUndoBlock(actorURL string, tc *TransmuteContext) map[string]any {
 	blockActivity := ToBlock(actorURL, tc)
-	return map[string]interface{}{
+	return map[string]any{
 		"@context": DefaultContext,
 		"id":       tc.LocalActorURL + "#undo-block-" + url.PathEscape(actorURL),
 		"type":     "Undo",

@@ -67,7 +67,7 @@ func (s *Server) handleGetFollowing(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	jsonResponse(w, map[string]interface{}{
+	jsonResponse(w, map[string]any{
 		"fediverse": fedItems,
 		"bluesky":   bskyItems,
 	}, http.StatusOK)
@@ -155,7 +155,7 @@ func (s *Server) handleFollowChange(w http.ResponseWriter, r *http.Request, add 
 	}
 
 	s.auditLog(auditAction, "bridge="+req.Bridge+" handle="+req.Handle)
-	resp := map[string]interface{}{"status": "ok"}
+	resp := map[string]any{"status": "ok"}
 	if !kind3Published {
 		resp["kind_3_pending"] = true
 		resp["message"] = pendingMsg

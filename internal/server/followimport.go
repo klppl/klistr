@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klppl/klistr/internal/ap"
 	gonostr "github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
-	"github.com/klppl/klistr/internal/ap"
 )
 
 // FollowPublisher can sign and publish Nostr events.

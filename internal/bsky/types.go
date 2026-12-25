@@ -23,9 +23,9 @@ type CreateSessionInput struct {
 
 // CreateRecordRequest is the request body for com.atproto.repo.createRecord.
 type CreateRecordRequest struct {
-	Repo       string      `json:"repo"`
-	Collection string      `json:"collection"`
-	Record     interface{} `json:"record"`
+	Repo       string `json:"repo"`
+	Collection string `json:"collection"`
+	Record     any    `json:"record"`
 }
 
 // CreateRecordResponse is returned by com.atproto.repo.createRecord.
@@ -165,7 +165,7 @@ type Notification struct {
 	CID       string      `json:"cid"`
 	Author    NotifAuthor `json:"author"`
 	Reason    string      `json:"reason"`
-	Record    interface{} `json:"record"`
+	Record    any         `json:"record"`
 	IsRead    bool        `json:"isRead"`
 	IndexedAt string      `json:"indexedAt"`
 }
@@ -198,7 +198,7 @@ type TimelinePost struct {
 	URI       string      `json:"uri"`
 	CID       string      `json:"cid"`
 	Author    NotifAuthor `json:"author"`
-	Record    interface{} `json:"record"`
+	Record    any         `json:"record"`
 	IndexedAt string      `json:"indexedAt"`
 }
 

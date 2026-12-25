@@ -32,10 +32,10 @@ const (
 )
 
 // Context is the standard JSON-LD @context for ActivityPub objects.
-var DefaultContext = []interface{}{
+var DefaultContext = []any{
 	ActivityStreamsNS,
 	SecurityNS,
-	map[string]interface{}{
+	map[string]any{
 		"Hashtag":       "as:Hashtag",
 		"sensitive":     "as:sensitive",
 		"schema":        "http://schema.org#",
@@ -54,7 +54,7 @@ var DefaultContext = []interface{}{
 
 // Actor represents an ActivityPub actor (Person, Service, etc.).
 type Actor struct {
-	Context           interface{}     `json:"@context,omitempty"`
+	Context           any             `json:"@context,omitempty"`
 	ID                string          `json:"id"`
 	Type              string          `json:"type"`
 	Name              string          `json:"name,omitempty"`
@@ -68,7 +68,7 @@ type Actor struct {
 	Icon              *Image          `json:"icon,omitempty"`
 	Image             *Image          `json:"image,omitempty"`
 	Attachment        []PropertyValue `json:"attachment,omitempty"`
-	Tag               []interface{}   `json:"tag,omitempty"`
+	Tag               []any           `json:"tag,omitempty"`
 	URL               string          `json:"url,omitempty"`
 	Endpoints         *Endpoints      `json:"endpoints,omitempty"`
 	ProxyOf           []Proxy         `json:"proxyOf,omitempty"`
@@ -101,24 +101,24 @@ type PropertyValue struct {
 
 // Note represents an ActivityPub Note (and related types: Article, Question).
 type Note struct {
-	Context      interface{}   `json:"@context,omitempty"`
-	ID           string        `json:"id"`
-	Type         string        `json:"type"`
-	AttributedTo string        `json:"attributedTo"`
-	Name         string        `json:"name,omitempty"` // Article title or Question text
-	Content      string        `json:"content"`
-	Published    string        `json:"published,omitempty"`
-	To           []string      `json:"to,omitempty"`
-	CC           []string      `json:"cc,omitempty"`
-	Tag          []interface{} `json:"tag,omitempty"`
-	Attachment   []Attachment  `json:"attachment,omitempty"`
-	URL          string        `json:"url,omitempty"`
-	InReplyTo    string        `json:"inReplyTo,omitempty"`
-	QuoteURL     string        `json:"quoteUrl,omitempty"`
-	Sensitive    bool          `json:"sensitive,omitempty"`
-	Summary      string        `json:"summary,omitempty"`
-	Generator    *Generator    `json:"generator,omitempty"`
-	ProxyOf      []Proxy       `json:"proxyOf,omitempty"`
+	Context      any          `json:"@context,omitempty"`
+	ID           string       `json:"id"`
+	Type         string       `json:"type"`
+	AttributedTo string       `json:"attributedTo"`
+	Name         string       `json:"name,omitempty"` // Article title or Question text
+	Content      string       `json:"content"`
+	Published    string       `json:"published,omitempty"`
+	To           []string     `json:"to,omitempty"`
+	CC           []string     `json:"cc,omitempty"`
+	Tag          []any        `json:"tag,omitempty"`
+	Attachment   []Attachment `json:"attachment,omitempty"`
+	URL          string       `json:"url,omitempty"`
+	InReplyTo    string       `json:"inReplyTo,omitempty"`
+	QuoteURL     string       `json:"quoteUrl,omitempty"`
+	Sensitive    bool         `json:"sensitive,omitempty"`
+	Summary      string       `json:"summary,omitempty"`
+	Generator    *Generator   `json:"generator,omitempty"`
+	ProxyOf      []Proxy      `json:"proxyOf,omitempty"`
 	// Poll fields (type=Question only).
 	OneOf       []QuestionOption `json:"oneOf,omitempty"`
 	AnyOf       []QuestionOption `json:"anyOf,omitempty"`
@@ -188,21 +188,21 @@ type Proxy struct {
 
 // Activity is a generic ActivityPub activity.
 type Activity struct {
-	Context   interface{} `json:"@context,omitempty"`
-	ID        string      `json:"id"`
-	Type      string      `json:"type"`
-	Actor     string      `json:"actor"`
-	Object    interface{} `json:"object"`
-	To        []string    `json:"to,omitempty"`
-	CC        []string    `json:"cc,omitempty"`
-	Published string      `json:"published,omitempty"`
-	ProxyOf   []Proxy     `json:"proxyOf,omitempty"`
+	Context   any      `json:"@context,omitempty"`
+	ID        string   `json:"id"`
+	Type      string   `json:"type"`
+	Actor     string   `json:"actor"`
+	Object    any      `json:"object"`
+	To        []string `json:"to,omitempty"`
+	CC        []string `json:"cc,omitempty"`
+	Published string   `json:"published,omitempty"`
+	ProxyOf   []Proxy  `json:"proxyOf,omitempty"`
 }
 
 // IncomingActivity is used for parsing incoming activities where the object
 // might be a string reference or an embedded object.
 type IncomingActivity struct {
-	Context   interface{}     `json:"@context,omitempty"`
+	Context   any             `json:"@context,omitempty"`
 	ID        string          `json:"id"`
 	Type      string          `json:"type"`
 	Actor     string          `json:"actor"`
@@ -216,11 +216,11 @@ type IncomingActivity struct {
 
 // OrderedCollection is a paginated AP collection.
 type OrderedCollection struct {
-	Context      interface{} `json:"@context"`
-	ID           string      `json:"id"`
-	Type         string      `json:"type"`
-	TotalItems   int         `json:"totalItems"`
-	OrderedItems interface{} `json:"orderedItems"`
+	Context      any    `json:"@context"`
+	ID           string `json:"id"`
+	Type         string `json:"type"`
+	TotalItems   int    `json:"totalItems"`
+	OrderedItems any    `json:"orderedItems"`
 }
 
 // WebFinger response structures.
@@ -262,9 +262,9 @@ type NodeInfoUsers struct {
 }
 
 // WithContext wraps an object with the default AP @context.
-func WithContext(v interface{}) map[string]interface{} {
+func WithContext(v any) map[string]any {
 	data, _ := json.Marshal(v)
-	m := make(map[string]interface{})
+	m := make(map[string]any)
 	_ = json.Unmarshal(data, &m)
 	m["@context"] = DefaultContext
 	return m

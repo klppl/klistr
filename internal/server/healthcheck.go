@@ -18,8 +18,8 @@ type healthcheckResponse struct {
 }
 
 type healthcheckSubsystems struct {
-	DB     dbCheck     `json:"db"`
-	Relays *relayCheck `json:"relays,omitempty"`
+	DB     dbCheck      `json:"db"`
+	Relays *relayCheck  `json:"relays,omitempty"`
 	Outbox *outboxCheck `json:"outbox,omitempty"`
 }
 

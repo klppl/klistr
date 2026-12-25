@@ -446,7 +446,7 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Return a minimal note — in a full implementation we'd fetch from relay.
-	note := map[string]interface{}{
+	note := map[string]any{
 		"@context":     ap.DefaultContext,
 		"id":           s.cfg.BaseURL("/objects/" + id),
 		"type":         "Note",
@@ -531,9 +531,9 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 			ids = nil
 		}
 
-		items := make([]interface{}, 0, len(ids))
+		items := make([]any, 0, len(ids))
 		for _, apID := range ids {
-			items = append(items, map[string]interface{}{
+			items = append(items, map[string]any{
 				"type":   "Create",
 				"id":     apID + "#create",
 				"actor":  localActorURL,
@@ -542,7 +542,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 
-		page := map[string]interface{}{
+		page := map[string]any{
 			"@context":     ap.DefaultContext,
 			"id":           outboxURL + "?page=true",
 			"type":         "OrderedCollectionPage",
@@ -560,7 +560,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 		count = 0
 	}
 
-	collection := map[string]interface{}{
+	collection := map[string]any{
 		"@context":   ap.DefaultContext,
 		"id":         outboxURL,
 		"type":       "OrderedCollection",
@@ -577,7 +577,7 @@ func (s *Server) handleTag(w http.ResponseWriter, r *http.Request) {
 		ID:           s.cfg.BaseURL("/tags/" + tag),
 		Type:         "OrderedCollection",
 		TotalItems:   0,
-		OrderedItems: []interface{}{},
+		OrderedItems: []any{},
 	}
 	apResponse(w, collection)
 }
@@ -790,7 +790,7 @@ func (s *Server) handleWebFinger(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" {
-		jsonResponse(w, map[string]interface{}{"names": map[string]string{}}, http.StatusOK)
+		jsonResponse(w, map[string]any{"names": map[string]string{}}, http.StatusOK)
 		return
 	}
 
@@ -814,7 +814,7 @@ func (s *Server) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	// Local user. NIP-05 names are case-insensitive per spec; echo back the
 	// requested name verbatim so the client can map its query to its display.
 	if strings.EqualFold(name, s.cfg.NostrUsername) {
-		jsonResponse(w, map[string]interface{}{
+		jsonResponse(w, map[string]any{
 			"names": map[string]string{name: s.cfg.NostrPublicKey},
 		}, http.StatusOK)
 		return
@@ -823,7 +823,7 @@ func (s *Server) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	// Fediverse handle lookup: "alice_at_mastodon.social" → "alice@mastodon.social"
 	if s.actorKeyStore != nil && s.actorResolver != nil {
 		if pubkey, ok := s.resolveRemoteHandle(r.Context(), name); ok {
-			jsonResponse(w, map[string]interface{}{
+			jsonResponse(w, map[string]any{
 				"names": map[string]string{name: pubkey},
 			}, http.StatusOK)
 			return
@@ -833,14 +833,14 @@ func (s *Server) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	// Bluesky handle lookup: "alice.bsky.social" → stored DID → derived pubkey.
 	if s.actorResolver != nil {
 		if pubkey, ok := s.resolveBskyHandle(name); ok {
-			jsonResponse(w, map[string]interface{}{
+			jsonResponse(w, map[string]any{
 				"names": map[string]string{name: pubkey},
 			}, http.StatusOK)
 			return
 		}
 	}
 
-	jsonResponse(w, map[string]interface{}{"names": map[string]string{}}, http.StatusOK)
+	jsonResponse(w, map[string]any{"names": map[string]string{}}, http.StatusOK)
 }
 
 // resolveBskyHandle looks up the DID stored for a Bluesky handle (written by
@@ -923,7 +923,7 @@ func (s *Server) handleHostMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
-	resp := map[string]interface{}{
+	resp := map[string]any{
 		"links": []map[string]string{
 			{
 				"rel":  "http://nodeinfo.diaspora.software/ns/schema/2.1",
@@ -1047,7 +1047,7 @@ func (s *Server) handleGetAuditLog(w http.ResponseWriter, r *http.Request) {
 
 // ─── Utility functions ────────────────────────────────────────────────────────
 
-func apResponse(w http.ResponseWriter, v interface{}) {
+func apResponse(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", activityJSONType)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
@@ -1055,7 +1055,7 @@ func apResponse(w http.ResponseWriter, v interface{}) {
 	}
 }
 
-func jsonResponse(w http.ResponseWriter, v interface{}, status int) {
+func jsonResponse(w http.ResponseWriter, v any, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {

@@ -399,7 +399,7 @@ func main() {
 	//   letters immediately instead of burning all max_attempts on a status
 	//   that will never change.
 	workerPool.RegisterDeliverer("ap", func(ctx context.Context, item outbox.Item) error {
-		var activity map[string]interface{}
+		var activity map[string]any
 		if err := json.Unmarshal([]byte(item.Payload), &activity); err != nil {
 			return fmt.Errorf("unmarshal AP activity: %w", err)
 		}

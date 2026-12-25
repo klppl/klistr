@@ -40,10 +40,10 @@ type PollerStore interface {
 
 // Poller polls Bluesky notifications and publishes them as Nostr events.
 type Poller struct {
-	Client        *Client
-	Publisher     Publisher
-	Signer        Signer
-	Store         PollerStore
+	Client         *Client
+	Publisher      Publisher
+	Signer         Signer
+	Store          PollerStore
 	LocalPubKey    string
 	LocalActorURL  string // used to record inbound Bluesky followers
 	LocalDomain    string // used to build NIP-05 identifiers for bridged Bluesky authors
@@ -283,7 +283,7 @@ func (p *Poller) bridgePost(ctx context.Context, post *TimelinePost) {
 		return
 	}
 
-	record, _ := post.Record.(map[string]interface{})
+	record, _ := post.Record.(map[string]any)
 
 	// Parse the post's own createdAt; fall back to indexedAt.
 	var createdAt nostr.Timestamp
@@ -303,7 +303,7 @@ func (p *Poller) bridgePost(ctx context.Context, post *TimelinePost) {
 	// Thread reply posts. If the parent is not yet bridged, fetch and bridge
 	// the full ancestor chain first so we can attach a proper reply tag.
 	var replyToID, rootID, parentURI, rootURI string
-	if replyBlock, ok := record["reply"].(map[string]interface{}); ok {
+	if replyBlock, ok := record["reply"].(map[string]any); ok {
 		parentURI = replyRefURI(replyBlock, "parent")
 		rootURI = replyRefURI(replyBlock, "root")
 		replyToID, rootID = p.resolveReplyRefs(replyBlock)
@@ -338,7 +338,7 @@ func (p *Poller) bridgePost(ctx context.Context, post *TimelinePost) {
 // bskyPost is the input to buildKind1: a Bluesky post record plus the thread
 // references the caller has already resolved.
 type bskyPost struct {
-	record    map[string]interface{}
+	record    map[string]any
 	uri       string // AT URI of the post
 	authorDID string
 	createdAt nostr.Timestamp
@@ -439,7 +439,6 @@ func (p *Poller) ensureAncestorsBridged(ctx context.Context, parentURI string) {
 	}
 }
 
-
 // didFromATURI extracts the authoring DID from an AT URI (at://did/collection/rkey).
 func didFromATURI(uri string) string {
 	rest := strings.TrimPrefix(uri, "at://")
@@ -465,8 +464,8 @@ func (p *Poller) pubkeyForDID(did string) string {
 }
 
 // replyRefURI returns reply[ref].uri ("parent" or "root") from a reply block.
-func replyRefURI(replyBlock map[string]interface{}, ref string) string {
-	if r, ok := replyBlock[ref].(map[string]interface{}); ok {
+func replyRefURI(replyBlock map[string]any, ref string) string {
+	if r, ok := replyBlock[ref].(map[string]any); ok {
 		uri, _ := r["uri"].(string)
 		return uri
 	}
@@ -475,13 +474,13 @@ func replyRefURI(replyBlock map[string]interface{}, ref string) string {
 
 // resolveReplyRefs looks up Nostr event IDs for the parent and root of a
 // Bluesky reply record. Returns empty strings if either is not bridged.
-func (p *Poller) resolveReplyRefs(replyBlock map[string]interface{}) (parentNostrID, rootNostrID string) {
-	if parent, ok := replyBlock["parent"].(map[string]interface{}); ok {
+func (p *Poller) resolveReplyRefs(replyBlock map[string]any) (parentNostrID, rootNostrID string) {
+	if parent, ok := replyBlock["parent"].(map[string]any); ok {
 		if uri, _ := parent["uri"].(string); uri != "" {
 			parentNostrID, _ = p.Store.GetNostrIDForObject(uri)
 		}
 	}
-	if root, ok := replyBlock["root"].(map[string]interface{}); ok {
+	if root, ok := replyBlock["root"].(map[string]any); ok {
 		if uri, _ := root["uri"].(string); uri != "" {
 			rootNostrID, _ = p.Store.GetNostrIDForObject(uri)
 		}
@@ -615,7 +614,7 @@ func (p *Poller) bridgeReply(ctx context.Context, n *Notification) bool {
 	// their profile and link back to the original Bluesky account.
 	p.publishBskyAuthorProfile(ctx, n)
 
-	record, _ := n.Record.(map[string]interface{})
+	record, _ := n.Record.(map[string]any)
 	event := p.buildKind1(bskyPost{
 		record:    record,
 		uri:       n.URI,
@@ -704,17 +703,17 @@ func (p *Poller) publishBskyAuthorProfile(ctx context.Context, n *Notification) 
 
 // extractContentWarning returns a content warning label value from a Bluesky
 // post record's self-labels block. Returns empty string if no CW label is found.
-func extractContentWarning(record map[string]interface{}) string {
-	labels, ok := record["labels"].(map[string]interface{})
+func extractContentWarning(record map[string]any) string {
+	labels, ok := record["labels"].(map[string]any)
 	if !ok {
 		return ""
 	}
-	values, ok := labels["values"].([]interface{})
+	values, ok := labels["values"].([]any)
 	if !ok {
 		return ""
 	}
 	for _, v := range values {
-		if m, ok := v.(map[string]interface{}); ok {
+		if m, ok := v.(map[string]any); ok {
 			if val, _ := m["val"].(string); val == "!warn" || val == "sexual" || val == "nudity" || val == "graphic-media" {
 				return val
 			}
@@ -725,24 +724,24 @@ func extractContentWarning(record map[string]interface{}) string {
 
 // extractMentionDIDs returns the unique DIDs from mention facets in a Bluesky
 // post record. These are used to add p-tags (mentions) to the bridged Nostr event.
-func extractMentionDIDs(record map[string]interface{}) []string {
-	facets, ok := record["facets"].([]interface{})
+func extractMentionDIDs(record map[string]any) []string {
+	facets, ok := record["facets"].([]any)
 	if !ok {
 		return nil
 	}
 	var dids []string
 	seen := make(map[string]bool)
 	for _, f := range facets {
-		fm, ok := f.(map[string]interface{})
+		fm, ok := f.(map[string]any)
 		if !ok {
 			continue
 		}
-		features, ok := fm["features"].([]interface{})
+		features, ok := fm["features"].([]any)
 		if !ok {
 			continue
 		}
 		for _, feat := range features {
-			featMap, ok := feat.(map[string]interface{})
+			featMap, ok := feat.(map[string]any)
 			if !ok {
 				continue
 			}

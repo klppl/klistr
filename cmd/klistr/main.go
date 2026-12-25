@@ -473,8 +473,7 @@ func main() {
 			if result.Error != nil {
 				// If the error is a kind-restriction policy rejection, return permanent failure
 				// so the worker dead-letters it immediately instead of retrying.
-				msg := result.Error.Error()
-				if strings.Contains(msg, "blocked: kind") && strings.Contains(msg, "is not allowed") {
+				if nostrpkg.IsKindRestriction(result.Error) {
 					return fmt.Errorf("%w: %v", outbox.ErrPermanentFailure, result.Error)
 				}
 				return result.Error

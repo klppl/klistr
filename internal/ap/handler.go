@@ -131,7 +131,9 @@ func (h *APHandler) handleFollow(ctx context.Context, activity IncomingActivity)
 	go h.Federator.Federate(context.Background(), accept)
 
 	// Notify local user of the new Fediverse follower via a DM to self.
-	go h.sendFollowNotification(context.Background(), activity.Actor)
+	go h.notifySelf("follow", func(ctx context.Context) string {
+		return "🔔 New Fediverse follower: " + h.actorHandle(ctx, activity.Actor)
+	})
 
 	return nil
 }
@@ -360,83 +362,46 @@ func (h *APHandler) handleUpdate(ctx context.Context, activity IncomingActivity)
 }
 
 func (h *APHandler) handleLike(ctx context.Context, activity IncomingActivity) error {
-	if !isPublic(activity) {
-		return nil
-	}
-
-	// Idempotency: skip if this Like activity was already processed (e.g. retry).
-	if _, ok := h.Store.GetNostrIDForObject(activity.ID); ok {
-		return nil
-	}
-
-	var objectID string
-	if err := json.Unmarshal(activity.Object, &objectID); err != nil {
-		return fmt.Errorf("parse like object: %w", err)
-	}
-
-	// Synchronously fetch the liked object if not yet cached so the Nostr ID
-	// lookup succeeds even when the Like arrives before the target post.
-	if _, ok := h.Store.GetNostrIDForObject(objectID); !ok {
-		h.fetchAndCacheObject(ctx, objectID)
-	}
-
-	nostrID, ok := h.Store.GetNostrIDForObject(objectID)
-	if !ok {
-		slog.Debug("like: cannot resolve Nostr ID for liked object", "object", objectID)
-		return nil
-	}
-
-	event := &nostr.Event{
-		Kind:      7,
-		Content:   "+",
-		CreatedAt: nostr.Now(),
-		Tags: nostr.Tags{
-			{"e", nostrID},
-			{"proxy", activity.ID, "activitypub"},
-		},
-	}
-
-	if err := h.signEvent(event, activity.Actor); err != nil {
-		return err
-	}
-	if err := h.Publisher.Publish(ctx, event); err != nil {
-		return err
-	}
-	if err := h.Store.AddObject(activity.ID, event.ID); err != nil {
-		slog.Warn("like: failed to store activity mapping", "error", err)
-	}
-	return nil
+	return h.handleReaction(ctx, activity, "+", "like")
 }
 
 func (h *APHandler) handleEmojiReact(ctx context.Context, activity IncomingActivity) error {
+	return h.handleReaction(ctx, activity, activity.Content, "emoji react")
+}
+
+// handleReaction bridges a Like or EmojiReact activity to a Nostr kind-7
+// reaction with the given content ("+" for a like, the emoji otherwise).
+// label names the activity type in errors and logs.
+func (h *APHandler) handleReaction(ctx context.Context, activity IncomingActivity, content, label string) error {
 	if !isPublic(activity) {
 		return nil
 	}
 
-	// Idempotency: skip if this EmojiReact activity was already processed.
+	// Idempotency: skip if this activity was already processed (e.g. retry).
 	if _, ok := h.Store.GetNostrIDForObject(activity.ID); ok {
 		return nil
 	}
 
 	var objectID string
 	if err := json.Unmarshal(activity.Object, &objectID); err != nil {
-		return fmt.Errorf("parse emoji react object: %w", err)
+		return fmt.Errorf("parse %s object: %w", label, err)
 	}
 
-	// Synchronously fetch the target object if not yet cached, same as handleLike.
+	// Synchronously fetch the target object if not yet cached so the Nostr ID
+	// lookup succeeds even when the reaction arrives before the target post.
 	if _, ok := h.Store.GetNostrIDForObject(objectID); !ok {
 		h.fetchAndCacheObject(ctx, objectID)
 	}
 
 	nostrID, ok := h.Store.GetNostrIDForObject(objectID)
 	if !ok {
-		slog.Debug("emoji react: cannot resolve Nostr ID for target object", "object", objectID)
+		slog.Debug(label+": cannot resolve Nostr ID for target object", "object", objectID)
 		return nil
 	}
 
 	event := &nostr.Event{
 		Kind:      7,
-		Content:   activity.Content,
+		Content:   content,
 		CreatedAt: nostr.Now(),
 		Tags: nostr.Tags{
 			{"e", nostrID},
@@ -451,7 +416,7 @@ func (h *APHandler) handleEmojiReact(ctx context.Context, activity IncomingActiv
 		return err
 	}
 	if err := h.Store.AddObject(activity.ID, event.ID); err != nil {
-		slog.Warn("emoji react: failed to store activity mapping", "error", err)
+		slog.Warn(label+": failed to store activity mapping", "error", err)
 	}
 	return nil
 }
@@ -1032,7 +997,9 @@ func (h *APHandler) handleReject(ctx context.Context, activity IncomingActivity)
 	}
 
 	// Notify local user via NIP-04 DM.
-	go h.sendRejectNotification(context.Background(), activity.Actor)
+	go h.notifySelf("reject", func(ctx context.Context) string {
+		return "🚫 Follow rejected by " + h.actorHandle(ctx, activity.Actor)
+	})
 	return nil
 }
 
@@ -1106,37 +1073,10 @@ func (h *APHandler) handleMove(ctx context.Context, activity IncomingActivity) e
 	h.Federator.Federate(bgCtx, BuildFollow(h.LocalActorURL, newActorURL))
 
 	// Notify local user.
-	go h.sendMoveNotification(context.Background(), oldActorURL, newActorURL)
+	go h.notifySelf("move", func(ctx context.Context) string {
+		return "📦 Followed account moved: " + h.actorHandle(ctx, oldActorURL) + " → " + h.actorHandle(ctx, newActorURL)
+	})
 	return nil
-}
-
-// sendMoveNotification delivers a NIP-04 DM to the local user when a followed
-// AP actor migrates to a new server.
-func (h *APHandler) sendMoveNotification(ctx context.Context, oldActorURL, newActorURL string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	resolve := func(actorURL string) string {
-		actor, err := FetchActor(ctx, actorURL)
-		if err != nil || actor == nil || actor.PreferredUsername == "" {
-			return actorURL
-		}
-		if domain := bridge.ExtractHost(actorURL); domain != "" {
-			return "@" + actor.PreferredUsername + "@" + domain
-		}
-		return actorURL
-	}
-
-	message := "📦 Followed account moved: " + resolve(oldActorURL) + " → " + resolve(newActorURL)
-
-	event, err := h.Signer.CreateDMToSelf(message)
-	if err != nil {
-		slog.Warn("failed to create move notification DM", "error", err)
-		return
-	}
-	if err := h.Publisher.Publish(ctx, event); err != nil {
-		slog.Warn("failed to publish move notification DM", "error", err)
-	}
 }
 
 func parseFollowFromObject(raw json.RawMessage) (followActor, followObject string, err error) {
@@ -1150,60 +1090,35 @@ func parseFollowFromObject(raw json.RawMessage) (followActor, followObject strin
 	return inner.Actor, followObject, nil
 }
 
-// sendRejectNotification delivers a NIP-04 DM to the local user when a
-// remote actor rejects an outbound follow request.
-func (h *APHandler) sendRejectNotification(ctx context.Context, actorURL string) {
+// notifySelf delivers a NIP-04 DM to the local user. kind names the
+// notification in logs; build produces the message and may fetch remote actors
+// with the given context. Run it in its own goroutine: it uses a fresh timeout
+// so the inbox request that triggered it can return immediately.
+func (h *APHandler) notifySelf(kind string, build func(ctx context.Context) string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	handle := actorURL
-	if actor, err := FetchActor(ctx, actorURL); err == nil && actor != nil {
-		if actor.PreferredUsername != "" {
-			if domain := bridge.ExtractHost(actorURL); domain != "" {
-				handle = "@" + actor.PreferredUsername + "@" + domain
-			}
-		}
-	}
-
-	message := "🚫 Follow rejected by " + handle
-
-	event, err := h.Signer.CreateDMToSelf(message)
+	event, err := h.Signer.CreateDMToSelf(build(ctx))
 	if err != nil {
-		slog.Warn("failed to create reject notification DM", "error", err)
+		slog.Warn("failed to create notification DM", "kind", kind, "error", err)
 		return
 	}
 	if err := h.Publisher.Publish(ctx, event); err != nil {
-		slog.Warn("failed to publish reject notification DM", "error", err)
+		slog.Warn("failed to publish notification DM", "kind", kind, "error", err)
 	}
 }
 
-// sendFollowNotification delivers a NIP-04 DM to the local user when a
-// Fediverse account follows them.
-func (h *APHandler) sendFollowNotification(ctx context.Context, followerActorURL string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	// Try to get a human-readable handle for the follower.
-	handle := followerActorURL
-	if actor, err := FetchActor(ctx, followerActorURL); err == nil && actor != nil {
-		if actor.PreferredUsername != "" {
-			if domain := bridge.ExtractHost(followerActorURL); domain != "" {
-				handle = "@" + actor.PreferredUsername + "@" + domain
-			}
-		}
+// actorHandle returns a human-readable "@user@domain" handle for an actor URL,
+// falling back to the URL itself when the actor cannot be fetched.
+func (h *APHandler) actorHandle(ctx context.Context, actorURL string) string {
+	actor, err := FetchActor(ctx, actorURL)
+	if err != nil || actor == nil || actor.PreferredUsername == "" {
+		return actorURL
 	}
-
-	message := "🔔 New Fediverse follower: " + handle
-
-	event, err := h.Signer.CreateDMToSelf(message)
-	if err != nil {
-		slog.Warn("failed to create follow notification DM", "error", err)
-		return
+	if domain := bridge.ExtractHost(actorURL); domain != "" {
+		return "@" + actor.PreferredUsername + "@" + domain
 	}
-
-	if err := h.Publisher.Publish(ctx, event); err != nil {
-		slog.Warn("failed to publish follow notification DM", "error", err)
-	}
+	return actorURL
 }
 
 // ─── Pure helpers ─────────────────────────────────────────────────────────────

@@ -296,7 +296,6 @@ func (p *Poller) bridgePost(ctx context.Context, post *TimelinePost) {
 	}
 
 	record, _ := post.Record.(map[string]interface{})
-	content := extractContentFromRecord(record)
 
 	// Parse the post's own createdAt; fall back to indexedAt.
 	var createdAt nostr.Timestamp
@@ -315,74 +314,113 @@ func (p *Poller) bridgePost(ctx context.Context, post *TimelinePost) {
 
 	// Thread reply posts. If the parent is not yet bridged, fetch and bridge
 	// the full ancestor chain first so we can attach a proper reply tag.
-	var replyToID, rootID, replyToPubkey, rootPubkey string
+	var replyToID, rootID, parentURI, rootURI string
 	if replyBlock, ok := record["reply"].(map[string]interface{}); ok {
-		parentURI := replyRefURI(replyBlock, "parent")
-		rootURI := replyRefURI(replyBlock, "root")
+		parentURI = replyRefURI(replyBlock, "parent")
+		rootURI = replyRefURI(replyBlock, "root")
 		replyToID, rootID = p.resolveReplyRefs(replyBlock)
 		if replyToID == "" && parentURI != "" {
 			// Parent not in DB — fetch the thread and bridge missing ancestors.
 			p.ensureAncestorsBridged(ctx, parentURI)
 			replyToID, rootID = p.resolveReplyRefs(replyBlock)
 		}
-		// NIP-10 reply p-tags: author of the parent (and root) being replied to.
-		replyToPubkey = p.pubkeyForDID(didFromATURI(parentURI))
-		rootPubkey = replyToPubkey
-		if rootURI != "" && rootURI != parentURI {
-			if pk := p.pubkeyForDID(didFromATURI(rootURI)); pk != "" {
-				rootPubkey = pk
-			}
+	}
+
+	event := p.buildKind1(bskyPost{
+		record:    record,
+		uri:       post.URI,
+		authorDID: post.Author.DID,
+		createdAt: createdAt,
+		parentURI: parentURI,
+		rootURI:   rootURI,
+		replyToID: replyToID,
+		rootID:    rootID,
+	})
+
+	// Publish a kind-0 for the author so clients can display their profile.
+	p.publishAuthorProfile(ctx, post.Author.DID, post.Author.Handle, post.Author.DisplayName)
+
+	if err := p.signAndPublish(ctx, event, post.Author.DID, post.URI); err != nil {
+		slog.Warn("bsky poller: failed to bridge post", "author", post.Author.Handle, "error", err)
+		return
+	}
+	slog.Info("bsky poller: bridged post", "author", post.Author.Handle, "uri", post.URI)
+}
+
+// bskyPost is the input to buildKind1: a Bluesky post record plus the thread
+// references the caller has already resolved.
+type bskyPost struct {
+	record    map[string]interface{}
+	uri       string // AT URI of the post
+	authorDID string
+	createdAt nostr.Timestamp
+	parentURI string // AT URIs of the reply parent/root; empty when not a reply
+	rootURI   string
+	replyToID string // Nostr event IDs of the parent/root; empty when not a reply
+	rootID    string
+}
+
+// buildKind1 converts a Bluesky post into an unsigned Nostr kind-1 event. It
+// is shared by the timeline path (bridgePost) and the notification path
+// (bridgeReply) so both produce identical tags for the same post.
+func (p *Poller) buildKind1(post bskyPost) *nostr.Event {
+	// NIP-10 reply p-tags: author of the parent (and root) being replied to.
+	replyToPubkey := p.pubkeyForDID(didFromATURI(post.parentURI))
+	rootPubkey := replyToPubkey
+	if post.rootURI != "" && post.rootURI != post.parentURI {
+		if pk := p.pubkeyForDID(didFromATURI(post.rootURI)); pk != "" {
+			rootPubkey = pk
 		}
 	}
 
 	// Quote post: resolve the quoted AT URI to a Nostr event ID.
 	var quoteEventID string
-	if uri := extractQuoteURI(record); uri != "" {
+	if uri := extractQuoteURI(post.record); uri != "" {
 		quoteEventID, _ = p.Store.GetNostrIDForObject(uri)
 	}
 
 	np := bridge.NormalizedPost{
-		Content:        content,
-		CreatedAt:      createdAt,
-		Images:         extractImagesFromRecord(record, post.Author.DID),
-		ReplyToEventID: replyToID,
-		RootEventID:    rootID,
+		Content:        extractContentFromRecord(post.record),
+		CreatedAt:      post.createdAt,
+		Images:         extractImagesFromRecord(post.record, post.authorDID),
+		ReplyToEventID: post.replyToID,
+		RootEventID:    post.rootID,
 		ReplyToPubkey:  replyToPubkey,
 		RootPubkey:     rootPubkey,
 		QuoteEventID:   quoteEventID,
-		Hashtags:       extractHashtagsFromRecord(record),
-		ContentWarning: extractContentWarning(record),
-		SourceURL:      atURIToHTTPS(post.URI),
+		Hashtags:       extractHashtagsFromRecord(post.record),
+		ContentWarning: extractContentWarning(post.record),
+		SourceURL:      atURIToHTTPS(post.uri),
 		ShowSourceLink: p.ShowSourceLink.Load(),
-		ProxyID:        post.URI,
+		ProxyID:        post.uri,
 		ProxyProtocol:  "atproto",
 	}
 
 	// Resolve mention facets → Nostr p-tags via deterministic key derivation.
-	for _, did := range extractMentionDIDs(record) {
+	for _, did := range extractMentionDIDs(post.record) {
 		tmpEvent := &nostr.Event{}
 		if err := p.Signer.Sign(tmpEvent, did); err == nil {
 			np.MentionPubkeys = append(np.MentionPubkeys, tmpEvent.PubKey)
 		}
 	}
 
-	event := bridge.BuildKind1Event(np)
+	return bridge.BuildKind1Event(np)
+}
 
-	// Publish a kind-0 for the author so clients can display their profile.
-	p.publishAuthorProfile(ctx, post.Author.DID, post.Author.Handle, post.Author.DisplayName)
-
-	if err := p.Signer.Sign(event, post.Author.DID); err != nil {
-		slog.Warn("bsky poller: sign failed", "author", post.Author.Handle, "error", err)
-		return
+// signAndPublish signs a bridged event with the derived key for the Bluesky
+// author's DID (a stable pseudonymous Nostr identity), publishes it, and
+// records the AT URI ↔ Nostr event ID mapping so later replies can thread.
+func (p *Poller) signAndPublish(ctx context.Context, event *nostr.Event, authorDID, atURI string) error {
+	if err := p.Signer.Sign(event, authorDID); err != nil {
+		return fmt.Errorf("sign: %w", err)
 	}
 	if err := p.Publisher.Publish(ctx, event); err != nil {
-		slog.Warn("bsky poller: publish failed", "author", post.Author.Handle, "error", err)
-		return
+		return fmt.Errorf("publish: %w", err)
 	}
-	if err := p.Store.AddObject(post.URI, event.ID); err != nil {
-		slog.Warn("bsky poller: store mapping failed", "uri", post.URI, "error", err)
+	if err := p.Store.AddObject(atURI, event.ID); err != nil {
+		slog.Warn("bsky poller: store mapping failed", "uri", atURI, "error", err)
 	}
-	slog.Info("bsky poller: bridged post", "author", post.Author.Handle, "uri", post.URI)
+	return nil
 }
 
 // ensureAncestorsBridged fetches the full ancestor chain for the given AT URI
@@ -590,66 +628,20 @@ func (p *Poller) bridgeReply(ctx context.Context, n *Notification) bool {
 	p.publishBskyAuthorProfile(ctx, n)
 
 	record, _ := n.Record.(map[string]interface{})
-	content := extractContentFromRecord(record)
+	event := p.buildKind1(bskyPost{
+		record:    record,
+		uri:       n.URI,
+		authorDID: n.Author.DID,
+		createdAt: nostr.Now(),
+		parentURI: parentURI,
+		rootURI:   rootURI,
+		replyToID: parentNostrID,
+		rootID:    rootNostrID,
+	})
 
-	// Quote post: resolve the quoted AT URI to a Nostr event ID.
-	var quoteEventID string
-	if uri := extractQuoteURI(record); uri != "" {
-		quoteEventID, _ = p.Store.GetNostrIDForObject(uri)
-	}
-
-	// NIP-10 reply p-tags: author of the parent (and root) being replied to.
-	replyToPubkey := p.pubkeyForDID(didFromATURI(parentURI))
-	rootPubkey := replyToPubkey
-	if rootURI != "" && rootURI != parentURI {
-		if pk := p.pubkeyForDID(didFromATURI(rootURI)); pk != "" {
-			rootPubkey = pk
-		}
-	}
-
-	np := bridge.NormalizedPost{
-		Content:        content,
-		CreatedAt:      nostr.Now(),
-		Images:         extractImagesFromRecord(record, n.Author.DID),
-		ReplyToEventID: parentNostrID,
-		RootEventID:    rootNostrID,
-		ReplyToPubkey:  replyToPubkey,
-		RootPubkey:     rootPubkey,
-		QuoteEventID:   quoteEventID,
-		Hashtags:       extractHashtagsFromRecord(record),
-		ContentWarning: extractContentWarning(record),
-		SourceURL:      atURIToHTTPS(n.URI),
-		ShowSourceLink: p.ShowSourceLink.Load(),
-		ProxyID:        n.URI,
-		ProxyProtocol:  "atproto",
-	}
-
-	// Resolve mention facets → Nostr p-tags via deterministic key derivation.
-	for _, did := range extractMentionDIDs(record) {
-		tmpEvent := &nostr.Event{}
-		if err := p.Signer.Sign(tmpEvent, did); err == nil {
-			np.MentionPubkeys = append(np.MentionPubkeys, tmpEvent.PubKey)
-		}
-	}
-
-	event := bridge.BuildKind1Event(np)
-
-	// Sign with a derived key for the Bluesky author's DID, giving them a
-	// stable pseudonymous Nostr identity across all their replies.
-	if err := p.Signer.Sign(event, n.Author.DID); err != nil {
-		slog.Warn("bsky poller: failed to sign reply event", "author", n.Author.Handle, "error", err)
+	if err := p.signAndPublish(ctx, event, n.Author.DID, n.URI); err != nil {
+		slog.Warn("bsky poller: failed to bridge reply", "author", n.Author.Handle, "error", err)
 		return false
-	}
-
-	if err := p.Publisher.Publish(ctx, event); err != nil {
-		slog.Warn("bsky poller: failed to publish reply event", "author", n.Author.Handle, "error", err)
-		return false
-	}
-
-	// Store AT URI → Nostr event ID so that when the local user replies to this
-	// event from Nostr, buildReply can resolve the AT URI for correct threading.
-	if err := p.Store.AddObject(n.URI, event.ID); err != nil {
-		slog.Warn("bsky poller: failed to store reply mapping", "atURI", n.URI, "error", err)
 	}
 
 	slog.Info("bsky poller: bridged reply into nostr thread",

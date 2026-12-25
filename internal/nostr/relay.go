@@ -595,12 +595,9 @@ func (p *Publisher) RecordRelayResult(relayURL string, err error) {
 		return
 	}
 
-	// Check if this is a "kind not allowed" policy rejection.
-	// Example: "msg: blocked: kind 1 is not allowed"
-	msg := err.Error()
-	if strings.Contains(msg, "blocked: kind") && strings.Contains(msg, "is not allowed") {
+	if IsKindRestriction(err) {
 		kind := -1
-		parts := strings.Fields(msg)
+		parts := strings.Fields(err.Error())
 		for i, part := range parts {
 			if part == "kind" && i+1 < len(parts) {
 				kind, _ = strconv.Atoi(parts[i+1])
@@ -623,6 +620,17 @@ func (p *Publisher) RecordRelayResult(relayURL string, err error) {
 			slog.Warn("relay circuit opened; will retry in 5 minutes", "relay", relayURL, "error", err)
 		}
 	}
+}
+
+// IsKindRestriction reports whether the relay rejected the event because it
+// does not accept that event kind, e.g. "msg: blocked: kind 1 is not allowed".
+// Retrying such a publish cannot succeed.
+func IsKindRestriction(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "blocked: kind") && strings.Contains(msg, "is not allowed")
 }
 
 // isPowRequired returns true if the relay rejected the event due to a

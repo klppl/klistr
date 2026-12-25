@@ -28,7 +28,6 @@ import (
 
 	"encoding/json"
 
-	gonostr "github.com/nbd-wtf/go-nostr"
 	"github.com/klppl/klistr/internal/ap"
 	"github.com/klppl/klistr/internal/bsky"
 	"github.com/klppl/klistr/internal/config"
@@ -36,6 +35,7 @@ import (
 	nostrpkg "github.com/klppl/klistr/internal/nostr"
 	"github.com/klppl/klistr/internal/outbox"
 	"github.com/klppl/klistr/internal/server"
+	gonostr "github.com/nbd-wtf/go-nostr"
 )
 
 // relayManagerAdapter satisfies server.RelayManager by delegating to Publisher and RelayPool.
@@ -49,7 +49,9 @@ type relayManagerAdapter struct {
 
 func (a *relayManagerAdapter) Relays() []string { return a.publisher.Relays() }
 
-func (a *relayManagerAdapter) RelayStatuses() []nostrpkg.RelayStatus { return a.publisher.RelayStatuses() }
+func (a *relayManagerAdapter) RelayStatuses() []nostrpkg.RelayStatus {
+	return a.publisher.RelayStatuses()
+}
 
 func (a *relayManagerAdapter) AddRelay(url string) bool {
 	added := a.publisher.AddRelay(url)
@@ -95,6 +97,29 @@ func (a *relayManagerAdapter) persist() {
 	if err := a.store.SetKV("nostr_relays", strings.Join(relays, ",")); err != nil {
 		slog.Warn("failed to persist relay list", "error", err)
 	}
+}
+
+// inboxStoreAdapter satisfies ap.InboxStore on top of the actor_inboxes table.
+type inboxStoreAdapter struct{ store *db.Store }
+
+func (a inboxStoreAdapter) LookupInboxes(actorURLs []string) (map[string]ap.InboxRecord, error) {
+	rows, err := a.store.GetActorInboxes(actorURLs)
+	if err != nil {
+		return nil, err
+	}
+	recs := make(map[string]ap.InboxRecord, len(rows))
+	for actorURL, row := range rows {
+		recs[actorURL] = ap.InboxRecord{Inbox: row.Inbox, SharedInbox: row.SharedInbox, FetchedAt: row.UpdatedAt}
+	}
+	return recs, nil
+}
+
+func (a inboxStoreAdapter) SaveInbox(actorURL string, rec ap.InboxRecord) error {
+	return a.store.SetActorInbox(actorURL, rec.Inbox, rec.SharedInbox)
+}
+
+func (a inboxStoreAdapter) ForgetInbox(actorURL string) error {
+	return a.store.DeleteActorInbox(actorURL)
 }
 
 // followPublisherAdapter satisfies server.FollowPublisher by delegating to
@@ -291,16 +316,17 @@ func main() {
 			return store.GetFollowers(actorURL)
 		},
 		Enqueuer: enqueuer,
+		Inboxes:  inboxStoreAdapter{store: store},
 	}
 
 	// ─── AP Handler (incoming ActivityPub → Nostr) ────────────────────────────
 	apHandler := &ap.APHandler{
-		LocalDomain:    cfg.LocalDomain,
-		LocalActorURL:  localActorURL,
-		Signer:         signer,
-		Publisher:      publisher,
-		Store:          store,
-		Federator:      federator,
+		LocalDomain:       cfg.LocalDomain,
+		LocalActorURL:     localActorURL,
+		Signer:            signer,
+		Publisher:         publisher,
+		Store:             store,
+		Federator:         federator,
 		NostrRelay:        cfg.PrimaryRelay(),
 		ShowSourceLink:    showSourceLink,
 		AutoAcceptFollows: autoAcceptFollowsBool,
@@ -412,6 +438,11 @@ func main() {
 		}
 		err := ap.DeliverActivity(ctx, item.DestURL, activity, federator.KeyID, keyPair.Private)
 		if err != nil && errors.Is(err, ap.ErrPermanent) {
+			// The stored inbox may be stale (actor moved or deleted): drop it
+			// so the next fan-out re-fetches the actor.
+			if _, delErr := store.DeleteActorInboxesByURL(item.DestURL); delErr != nil {
+				slog.Debug("failed to drop stored inbox after permanent failure", "inbox", item.DestURL, "error", delErr)
+			}
 			return fmt.Errorf("%w: %s", outbox.ErrPermanentFailure, err)
 		}
 		return err

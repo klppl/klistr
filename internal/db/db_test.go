@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -188,5 +189,56 @@ func TestRebind(t *testing.T) {
 	const want = `UPDATE t SET a = $1, b = 'what?' WHERE c = $2 AND d LIKE 'http%'`
 	if got := Rebind("postgres", q); got != want {
 		t.Errorf("postgres:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestActorInboxes(t *testing.T) {
+	s := openMemStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// More actors than one IN batch, to exercise the batching.
+	var urls []string
+	for i := 0; i < actorInboxBatch+25; i++ {
+		u := fmt.Sprintf("https://example.com/users/u%d", i)
+		urls = append(urls, u)
+		if err := s.SetActorInbox(u, u+"/inbox", "https://example.com/inbox"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetActorInbox("https://solo.example/users/a", "https://solo.example/a/inbox", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert replaces.
+	if err := s.SetActorInbox(urls[0], "https://example.com/new-inbox", "https://example.com/inbox"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.GetActorInboxes(append(urls, "https://solo.example/users/a", "https://unknown.example/users/x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(urls)+1 {
+		t.Fatalf("got %d records, want %d", len(got), len(urls)+1)
+	}
+	if got[urls[0]].Inbox != "https://example.com/new-inbox" {
+		t.Errorf("upsert did not replace inbox: %+v", got[urls[0]])
+	}
+	if got[urls[1]].UpdatedAt.IsZero() {
+		t.Error("UpdatedAt not parsed")
+	}
+	if empty, err := s.GetActorInboxes(nil); err != nil || len(empty) != 0 {
+		t.Errorf("empty lookup = %v, %v", empty, err)
+	}
+
+	if n, err := s.DeleteActorInboxesByURL("https://example.com/inbox"); err != nil || int(n) != len(urls) {
+		t.Errorf("DeleteActorInboxesByURL removed %d (err %v), want %d", n, err, len(urls))
+	}
+	if err := s.DeleteActorInbox("https://solo.example/users/a"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetActorInboxes([]string{urls[3], "https://solo.example/users/a"}); len(got) != 0 {
+		t.Errorf("records remain after delete: %v", got)
 	}
 }

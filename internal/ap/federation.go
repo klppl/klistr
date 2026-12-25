@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 
@@ -26,6 +28,28 @@ type Enqueuer interface {
 // servers; 1000 is comfortably above that and prevents unbounded memory growth.
 const federationLimiterCapacity = 1000
 
+// inboxMaxAge is how long a stored actor inbox is trusted before the actor is
+// re-fetched. Inboxes almost never change; a stale one is also dropped as soon
+// as a delivery to it fails permanently (the AP outbox deliverer in main.go).
+const inboxMaxAge = 7 * 24 * time.Hour
+
+// InboxRecord is a remote actor's delivery addresses as last fetched.
+type InboxRecord struct {
+	Inbox       string
+	SharedInbox string // empty when the actor's server has none
+	FetchedAt   time.Time
+}
+
+// InboxStore persists actor inboxes so fan-out does not have to re-fetch every
+// recipient's actor document.
+type InboxStore interface {
+	// LookupInboxes returns the stored records for the given actor URLs.
+	// Actors without a record are absent from the map.
+	LookupInboxes(actorURLs []string) (map[string]InboxRecord, error)
+	SaveInbox(actorURL string, rec InboxRecord) error
+	ForgetInbox(actorURL string) error
+}
+
 // Federator handles outbound federation of AP activities.
 type Federator struct {
 	LocalDomain string
@@ -37,6 +61,9 @@ type Federator struct {
 	Concurrency int
 	// Enqueuer routes deliveries through the outbox queue. Required.
 	Enqueuer Enqueuer
+	// Inboxes persists resolved actor inboxes. Optional: when nil every
+	// recipient's actor is fetched (subject to the in-memory object cache).
+	Inboxes InboxStore
 
 	// perHostLimiter holds per-origin *rate.Limiter values, bounded so that
 	// a long-running bridge that touches many distinct origins doesn't leak
@@ -176,10 +203,13 @@ func (f *Federator) collectRecipients(ctx context.Context, activity map[string]i
 }
 
 // resolveInboxes converts recipient IDs to inbox URLs, deduplicating by origin.
-// Actor fetches are performed concurrently (bounded by federationConcurrency)
-// so a large follower list doesn't serialize into N sequential 10s HTTP calls.
+//
+// Inboxes come from the InboxStore when a fresh record exists, so a fan-out to
+// N followers costs one DB query instead of N actor fetches. Only actors with
+// no record, or one older than inboxMaxAge, are fetched (concurrently, bounded
+// by the federation concurrency); a stale record is kept as the fallback when
+// its refresh fails.
 func (f *Federator) resolveInboxes(ctx context.Context, recipients map[string]struct{}) map[string]struct{} {
-	// Filter to only the IDs that need an outbound fetch.
 	var toResolve []string
 	for recipientID := range recipients {
 		if !IsActorID(recipientID) || IsLocalID(recipientID, f.LocalDomain) || recipientID == PublicURI {
@@ -188,52 +218,89 @@ func (f *Federator) resolveInboxes(ctx context.Context, recipients map[string]st
 		toResolve = append(toResolve, recipientID)
 	}
 
-	var (
-		mu      sync.Mutex
-		inboxes = make(map[string]struct{})
-		seen    = make(map[string]struct{}) // origins already covered by a shared inbox
-		sem     = make(chan struct{}, f.concurrency())
-		wg      sync.WaitGroup
-	)
+	known := map[string]InboxRecord{}
+	if f.Inboxes != nil && len(toResolve) > 0 {
+		recs, err := f.Inboxes.LookupInboxes(toResolve)
+		if err != nil {
+			slog.Warn("federation: inbox lookup failed; fetching actors instead", "error", err)
+		} else if recs != nil {
+			known = recs
+		}
+	}
 
-	for _, recipientID := range toResolve {
+	// Fetch the actors we have no fresh record for.
+	var (
+		mu  sync.Mutex
+		sem = make(chan struct{}, f.concurrency())
+		wg  sync.WaitGroup
+	)
+	cutoff := time.Now().Add(-inboxMaxAge)
+	for _, id := range toResolve {
+		if rec, ok := known[id]; ok && rec.FetchedAt.After(cutoff) {
+			continue
+		}
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(id string) {
 			defer func() { <-sem; wg.Done() }()
 
 			actor, err := FetchActor(ctx, id)
-			if err != nil {
+			if errors.Is(err, ErrGone) {
+				// Actor was deleted: drop any stored inbox rather than keep delivering.
+				mu.Lock()
+				delete(known, id)
+				mu.Unlock()
+				if f.Inboxes != nil {
+					if err := f.Inboxes.ForgetInbox(id); err != nil {
+						slog.Debug("federation: failed to forget inbox", "actor", id, "error", err)
+					}
+				}
+				return
+			}
+			if err != nil || actor == nil {
+				// Keeps the stale record, if any, as the fallback.
 				slog.Debug("failed to fetch actor for federation", "actor", id, "error", err)
 				return
 			}
 
-			inbox := actor.Inbox
-			if actor.Endpoints != nil && actor.Endpoints.SharedInbox != "" {
-				// Use shared inbox, but only once per origin to avoid
-				// delivering the same activity multiple times to one server.
-				origin := extractOrigin(actor.Endpoints.SharedInbox)
-				mu.Lock()
-				_, already := seen[origin]
-				if !already {
-					seen[origin] = struct{}{}
-				}
-				mu.Unlock()
-				if already {
-					return // another goroutine already claimed this origin
-				}
-				inbox = actor.Endpoints.SharedInbox
+			rec := InboxRecord{Inbox: actor.Inbox, FetchedAt: time.Now()}
+			if actor.Endpoints != nil {
+				rec.SharedInbox = actor.Endpoints.SharedInbox
 			}
-
-			if inbox != "" {
-				mu.Lock()
-				inboxes[inbox] = struct{}{}
-				mu.Unlock()
+			mu.Lock()
+			known[id] = rec
+			mu.Unlock()
+			if f.Inboxes != nil && rec.Inbox != "" {
+				if err := f.Inboxes.SaveInbox(id, rec); err != nil {
+					slog.Debug("federation: failed to store inbox", "actor", id, "error", err)
+				}
 			}
-		}(recipientID)
+		}(id)
 	}
-
 	wg.Wait()
+
+	inboxes := make(map[string]struct{})
+	seen := make(map[string]struct{}) // origins already covered by a shared inbox
+	for _, id := range toResolve {
+		rec, ok := known[id]
+		if !ok {
+			continue
+		}
+		inbox := rec.Inbox
+		if rec.SharedInbox != "" {
+			// Use shared inbox, but only once per origin to avoid
+			// delivering the same activity multiple times to one server.
+			origin := extractOrigin(rec.SharedInbox)
+			if _, already := seen[origin]; already {
+				continue
+			}
+			seen[origin] = struct{}{}
+			inbox = rec.SharedInbox
+		}
+		if inbox != "" {
+			inboxes[inbox] = struct{}{}
+		}
+	}
 	return inboxes
 }
 

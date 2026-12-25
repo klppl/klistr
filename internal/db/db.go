@@ -111,6 +111,14 @@ var commonMigrations = []string{
 	)`,
 	// Indexes covering the LIKE-prefix filters used by Stats() and type-filtered
 	// follower/following queries. Prefix scans are efficient once the column is indexed.
+	// actor_inboxes caches each remote actor's delivery addresses so outbound
+	// fan-out does not re-fetch every follower's actor document.
+	`CREATE TABLE IF NOT EXISTS actor_inboxes (
+		actor_url    TEXT NOT NULL PRIMARY KEY,
+		inbox        TEXT NOT NULL,
+		shared_inbox TEXT NOT NULL DEFAULT '',
+		updated_at   TEXT NOT NULL
+	)`,
 	`CREATE INDEX IF NOT EXISTS objects_ap_id ON objects(ap_id)`,
 	`CREATE INDEX IF NOT EXISTS follows_follower_type ON follows(followed_id, follower_id)`,
 	// Append-only admin audit log.  ts is an RFC3339Nano timestamp; ISO 8601
@@ -418,6 +426,82 @@ func (s *Store) GetActorForKey(pubkey string) (string, bool) {
 		return "", false
 	}
 	return apActorURL, true
+}
+
+// ─── Actor inboxes ────────────────────────────────────────────────────────────
+
+// ActorInbox is a remote AP actor's delivery addresses as last fetched.
+type ActorInbox struct {
+	Inbox       string
+	SharedInbox string // empty when the actor's server has none
+	UpdatedAt   time.Time
+}
+
+// actorInboxBatch bounds the number of placeholders in one IN (...) query.
+const actorInboxBatch = 500
+
+// GetActorInboxes returns the stored inboxes for the given actor URLs. Actors
+// without a stored inbox are absent from the result.
+func (s *Store) GetActorInboxes(actorURLs []string) (map[string]ActorInbox, error) {
+	result := make(map[string]ActorInbox, len(actorURLs))
+	for start := 0; start < len(actorURLs); start += actorInboxBatch {
+		batch := actorURLs[start:min(start+actorInboxBatch, len(actorURLs))]
+		args := make([]any, len(batch))
+		for i, u := range batch {
+			args[i] = u
+		}
+		q := `SELECT actor_url, inbox, shared_inbox, updated_at FROM actor_inboxes
+			WHERE actor_url IN (?` + strings.Repeat(", ?", len(batch)-1) + `)`
+		rows, err := s.db.Query(s.rebind(q), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var actorURL, updatedAt string
+			var ai ActorInbox
+			if err := rows.Scan(&actorURL, &ai.Inbox, &ai.SharedInbox, &updatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ai.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+			result[actorURL] = ai
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// SetActorInbox stores (or replaces) an actor's inboxes, stamped with the
+// current time.
+func (s *Store) SetActorInbox(actorURL, inbox, sharedInbox string) error {
+	_, err := s.db.Exec(s.rebind(`INSERT INTO actor_inboxes (actor_url, inbox, shared_inbox, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(actor_url) DO UPDATE SET
+			inbox = excluded.inbox, shared_inbox = excluded.shared_inbox, updated_at = excluded.updated_at`),
+		actorURL, inbox, sharedInbox, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// DeleteActorInbox removes the stored inboxes for one actor.
+func (s *Store) DeleteActorInbox(actorURL string) error {
+	_, err := s.db.Exec(s.rebind(`DELETE FROM actor_inboxes WHERE actor_url = ?`), actorURL)
+	return err
+}
+
+// DeleteActorInboxesByURL removes every stored record that delivers to the
+// given inbox URL (as a personal or shared inbox), so the affected actors are
+// re-fetched on the next fan-out. Called when a delivery fails permanently.
+func (s *Store) DeleteActorInboxesByURL(inboxURL string) (int64, error) {
+	result, err := s.db.Exec(s.rebind(`DELETE FROM actor_inboxes WHERE inbox = ? OR shared_inbox = ?`),
+		inboxURL, inboxURL)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // ─── Key-Value store ──────────────────────────────────────────────────────────

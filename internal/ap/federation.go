@@ -228,17 +228,25 @@ func (f *Federator) resolveInboxes(ctx context.Context, recipients map[string]st
 		}
 	}
 
+	// Decide what to fetch before starting any goroutine: known is only read
+	// here and only written again after wg.Wait, so it needs no lock.
+	cutoff := time.Now().Add(-inboxMaxAge)
+	var toFetch []string
+	for _, id := range toResolve {
+		if rec, ok := known[id]; !ok || !rec.FetchedAt.After(cutoff) {
+			toFetch = append(toFetch, id)
+		}
+	}
+
 	// Fetch the actors we have no fresh record for.
 	var (
-		mu  sync.Mutex
-		sem = make(chan struct{}, f.concurrency())
-		wg  sync.WaitGroup
+		mu      sync.Mutex
+		fetched = make(map[string]InboxRecord) // successful refreshes
+		gone    []string                       // actors that answered 410
+		sem     = make(chan struct{}, f.concurrency())
+		wg      sync.WaitGroup
 	)
-	cutoff := time.Now().Add(-inboxMaxAge)
-	for _, id := range toResolve {
-		if rec, ok := known[id]; ok && rec.FetchedAt.After(cutoff) {
-			continue
-		}
+	for _, id := range toFetch {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(id string) {
@@ -246,15 +254,9 @@ func (f *Federator) resolveInboxes(ctx context.Context, recipients map[string]st
 
 			actor, err := FetchActor(ctx, id)
 			if errors.Is(err, ErrGone) {
-				// Actor was deleted: drop any stored inbox rather than keep delivering.
 				mu.Lock()
-				delete(known, id)
+				gone = append(gone, id)
 				mu.Unlock()
-				if f.Inboxes != nil {
-					if err := f.Inboxes.ForgetInbox(id); err != nil {
-						slog.Debug("federation: failed to forget inbox", "actor", id, "error", err)
-					}
-				}
 				return
 			}
 			if err != nil || actor == nil {
@@ -268,16 +270,29 @@ func (f *Federator) resolveInboxes(ctx context.Context, recipients map[string]st
 				rec.SharedInbox = actor.Endpoints.SharedInbox
 			}
 			mu.Lock()
-			known[id] = rec
+			fetched[id] = rec
 			mu.Unlock()
-			if f.Inboxes != nil && rec.Inbox != "" {
-				if err := f.Inboxes.SaveInbox(id, rec); err != nil {
-					slog.Debug("federation: failed to store inbox", "actor", id, "error", err)
-				}
-			}
 		}(id)
 	}
 	wg.Wait()
+
+	for id, rec := range fetched {
+		known[id] = rec
+		if f.Inboxes != nil && rec.Inbox != "" {
+			if err := f.Inboxes.SaveInbox(id, rec); err != nil {
+				slog.Debug("federation: failed to store inbox", "actor", id, "error", err)
+			}
+		}
+	}
+	for _, id := range gone {
+		// Actor was deleted: drop any stored inbox rather than keep delivering.
+		delete(known, id)
+		if f.Inboxes != nil {
+			if err := f.Inboxes.ForgetInbox(id); err != nil {
+				slog.Debug("federation: failed to forget inbox", "actor", id, "error", err)
+			}
+		}
+	}
 
 	inboxes := make(map[string]struct{})
 	seen := make(map[string]struct{}) // origins already covered by a shared inbox

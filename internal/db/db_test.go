@@ -179,3 +179,14 @@ func TestOpen_PragmasOnEveryConnection(t *testing.T) {
 		}
 	}
 }
+
+func TestRebind(t *testing.T) {
+	const q = `UPDATE t SET a = ?, b = 'what?' WHERE c = ? AND d LIKE 'http%'`
+	if got := Rebind("sqlite", q); got != q {
+		t.Errorf("sqlite: query changed: %s", got)
+	}
+	const want = `UPDATE t SET a = $1, b = 'what?' WHERE c = $2 AND d LIKE 'http%'`
+	if got := Rebind("postgres", q); got != want {
+		t.Errorf("postgres:\n got %s\nwant %s", got, want)
+	}
+}

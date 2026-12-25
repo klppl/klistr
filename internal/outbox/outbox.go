@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/klppl/klistr/internal/db"
 )
 
 // Status constants for outbox items.
@@ -57,6 +59,9 @@ type Queue struct {
 func NewQueue(db *sql.DB, driver string) *Queue {
 	return &Queue{db: db, driver: driver}
 }
+
+// rebind adapts a query written with ? placeholders to the queue's driver.
+func (q *Queue) rebind(query string) string { return db.Rebind(q.driver, query) }
 
 // Migrate creates the outbox table if it doesn't exist.
 // This is also called from db.Store.Migrate via commonMigrations,
@@ -148,20 +153,11 @@ func (q *Queue) Enqueue(item Item) (int64, error) {
 
 	// ON CONFLICT clause must repeat the partial index's WHERE predicate so
 	// SQLite (and PostgreSQL) can match the right unique index.
-	var query string
-	if q.driver == "sqlite" {
-		query = `INSERT INTO outbox (dest_type, dest_url, payload, priority, status, attempts, max_attempts, next_retry_at, created_at, source_event_id)
+	query := q.rebind(`INSERT INTO outbox (dest_type, dest_url, payload, priority, status, attempts, max_attempts, next_retry_at, created_at, source_event_id)
 			VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
 			ON CONFLICT(dest_type, dest_url, source_event_id)
 				WHERE source_event_id IS NOT NULL AND source_event_id != ''
-				DO NOTHING`
-	} else {
-		query = `INSERT INTO outbox (dest_type, dest_url, payload, priority, status, attempts, max_attempts, next_retry_at, created_at, source_event_id)
-			VALUES ($1, $2, $3, $4, 'pending', 0, $5, $6, $7, $8)
-			ON CONFLICT (dest_type, dest_url, source_event_id)
-				WHERE source_event_id IS NOT NULL AND source_event_id != ''
-				DO NOTHING`
-	}
+				DO NOTHING`)
 
 	result, err := q.db.Exec(query,
 		item.DestType,
@@ -195,16 +191,9 @@ func (q *Queue) Claim(destType string) (Item, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	// ── Probe (no tx). The vast majority of polls hit this with ErrNoRows. ──
-	var probeQ string
-	if q.driver == "sqlite" {
-		probeQ = `SELECT id FROM outbox
+	probeQ := q.rebind(`SELECT id FROM outbox
 			WHERE status = 'pending' AND dest_type = ? AND next_retry_at <= ?
-			ORDER BY priority, next_retry_at LIMIT 1`
-	} else {
-		probeQ = `SELECT id FROM outbox
-			WHERE status = 'pending' AND dest_type = $1 AND next_retry_at <= $2
-			ORDER BY priority, next_retry_at LIMIT 1`
-	}
+			ORDER BY priority, next_retry_at LIMIT 1`)
 	var probeID int64
 	err := q.db.QueryRow(probeQ, destType, now).Scan(&probeID)
 	if err == sql.ErrNoRows {
@@ -244,12 +233,7 @@ func (q *Queue) Claim(destType string) (Item, bool, error) {
 	}
 
 	claimedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	var updateQ string
-	if q.driver == "sqlite" {
-		updateQ = `UPDATE outbox SET status = 'claimed', claimed_at = ? WHERE id = ?`
-	} else {
-		updateQ = `UPDATE outbox SET status = 'claimed', claimed_at = $1 WHERE id = $2`
-	}
+	updateQ := q.rebind(`UPDATE outbox SET status = 'claimed', claimed_at = ? WHERE id = ?`)
 	if _, err := tx.Exec(updateQ, claimedAt, id); err != nil {
 		return Item{}, false, fmt.Errorf("outbox claim update: %w", err)
 	}
@@ -265,12 +249,7 @@ func (q *Queue) Claim(destType string) (Item, bool, error) {
 // Complete marks an item as done.
 func (q *Queue) Complete(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'done', completed_at = ? WHERE id = ?`
-	} else {
-		query = `UPDATE outbox SET status = 'done', completed_at = $1 WHERE id = $2`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'done', completed_at = ? WHERE id = ?`)
 	_, err := q.db.Exec(query, now, id)
 	return err
 }
@@ -286,12 +265,7 @@ func (q *Queue) Fail(id int64, errMsg string) error {
 	newAttempts := item.Attempts + 1
 	if newAttempts >= item.MaxAttempts {
 		// Dead letter.
-		var query string
-		if q.driver == "sqlite" {
-			query = `UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`
-		} else {
-			query = `UPDATE outbox SET status = 'dead', attempts = $1, last_error = $2 WHERE id = $3`
-		}
+		query := q.rebind(`UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`)
 		_, err := q.db.Exec(query, newAttempts, errMsg, id)
 		return err
 	}
@@ -300,12 +274,7 @@ func (q *Queue) Fail(id int64, errMsg string) error {
 	delay := DefaultBackoff(newAttempts + 1) // +1 because attempt is 1-based for backoff
 	nextRetry := time.Now().UTC().Add(delay).Format(time.RFC3339Nano)
 
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'pending', attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?`
-	} else {
-		query = `UPDATE outbox SET status = 'pending', attempts = $1, last_error = $2, next_retry_at = $3 WHERE id = $4`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?`)
 	_, err = q.db.Exec(query, newAttempts, errMsg, nextRetry, id)
 	return err
 }
@@ -314,12 +283,7 @@ func (q *Queue) Fail(id int64, errMsg string) error {
 // without incrementing the attempt counter. Used for circuit-open fast-fail.
 func (q *Queue) Reschedule(id int64, delay time.Duration) error {
 	nextRetry := time.Now().UTC().Add(delay).Format(time.RFC3339Nano)
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'pending', next_retry_at = ? WHERE id = ?`
-	} else {
-		query = `UPDATE outbox SET status = 'pending', next_retry_at = $1 WHERE id = $2`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'pending', next_retry_at = ? WHERE id = ?`)
 	_, err := q.db.Exec(query, nextRetry, id)
 	return err
 }
@@ -331,28 +295,16 @@ func (q *Queue) Kill(id int64, errMsg string) error {
 		return err
 	}
 	newAttempts := item.Attempts + 1
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`
-	} else {
-		query = `UPDATE outbox SET status = 'dead', attempts = $1, last_error = $2 WHERE id = $3`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'dead', attempts = ?, last_error = ? WHERE id = ?`)
 	_, err = q.db.Exec(query, newAttempts, errMsg, id)
 	return err
 }
 
 // Get retrieves a single outbox item by ID.
 func (q *Queue) Get(id int64) (Item, error) {
-	var query string
-	if q.driver == "sqlite" {
-		query = `SELECT id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
+	query := q.rebind(`SELECT id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
 			next_retry_at, COALESCE(last_error, ''), created_at, completed_at, COALESCE(source_event_id, '')
-			FROM outbox WHERE id = ?`
-	} else {
-		query = `SELECT id, dest_type, dest_url, payload, priority, status, attempts, max_attempts,
-			next_retry_at, COALESCE(last_error, ''), created_at, completed_at, COALESCE(source_event_id, '')
-			FROM outbox WHERE id = $1`
-	}
+			FROM outbox WHERE id = ?`)
 
 	var item Item
 	var nextRetry, createdAt string
@@ -407,12 +359,7 @@ func (q *Queue) Stats() (QueueStats, error) {
 // RetryDead resets a dead-lettered item back to pending with zero attempts.
 func (q *Queue) RetryDead(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE id = ? AND status = 'dead'`
-	} else {
-		query = `UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = $1 WHERE id = $2 AND status = 'dead'`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE id = ? AND status = 'dead'`)
 	result, err := q.db.Exec(query, now, id)
 	if err != nil {
 		return err
@@ -428,12 +375,7 @@ func (q *Queue) RetryDead(id int64) error {
 // URL back to pending with zero attempts. Returns the number of items reset.
 func (q *Queue) RetryDeadForDest(destURL string) (int64, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE dest_url = ? AND status = 'dead'`
-	} else {
-		query = `UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = $1 WHERE dest_url = $2 AND status = 'dead'`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'pending', attempts = 0, next_retry_at = ? WHERE dest_url = ? AND status = 'dead'`)
 	result, err := q.db.Exec(query, now, destURL)
 	if err != nil {
 		return 0, err
@@ -448,14 +390,8 @@ func (q *Queue) RetryDeadForDest(destURL string) (int64, error) {
 func (q *Queue) ReapStale(maxAge time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-maxAge).Format(time.RFC3339Nano)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var query string
-	if q.driver == "sqlite" {
-		query = `UPDATE outbox SET status = 'pending', claimed_at = NULL, next_retry_at = ?
-			WHERE status = 'claimed' AND claimed_at IS NOT NULL AND claimed_at < ?`
-	} else {
-		query = `UPDATE outbox SET status = 'pending', claimed_at = NULL, next_retry_at = $1
-			WHERE status = 'claimed' AND claimed_at IS NOT NULL AND claimed_at < $2`
-	}
+	query := q.rebind(`UPDATE outbox SET status = 'pending', claimed_at = NULL, next_retry_at = ?
+			WHERE status = 'claimed' AND claimed_at IS NOT NULL AND claimed_at < ?`)
 	result, err := q.db.Exec(query, now, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("outbox reap stale: %w", err)
@@ -470,12 +406,7 @@ func (q *Queue) Cleanup(doneTTL, deadTTL time.Duration) (int64, error) {
 
 	var total int64
 
-	var q1 string
-	if q.driver == "sqlite" {
-		q1 = `DELETE FROM outbox WHERE status = 'done' AND completed_at < ?`
-	} else {
-		q1 = `DELETE FROM outbox WHERE status = 'done' AND completed_at < $1`
-	}
+	q1 := q.rebind(`DELETE FROM outbox WHERE status = 'done' AND completed_at < ?`)
 	result, err := q.db.Exec(q1, doneCutoff)
 	if err != nil {
 		return 0, err
@@ -483,12 +414,7 @@ func (q *Queue) Cleanup(doneTTL, deadTTL time.Duration) (int64, error) {
 	n, _ := result.RowsAffected()
 	total += n
 
-	var q2 string
-	if q.driver == "sqlite" {
-		q2 = `DELETE FROM outbox WHERE status = 'dead' AND created_at < ?`
-	} else {
-		q2 = `DELETE FROM outbox WHERE status = 'dead' AND created_at < $1`
-	}
+	q2 := q.rebind(`DELETE FROM outbox WHERE status = 'dead' AND created_at < ?`)
 	result, err = q.db.Exec(q2, deadCutoff)
 	if err != nil {
 		return total, err

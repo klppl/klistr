@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -264,7 +265,7 @@ func (s *Store) GetAPIDForObject(nostrID string) (string, bool) {
 		return v, true
 	}
 	var apID string
-	err := s.db.QueryRow(`SELECT ap_id FROM objects WHERE nostr_id = `+s.ph(), nostrID).Scan(&apID)
+	err := s.db.QueryRow(s.rebind(`SELECT ap_id FROM objects WHERE nostr_id = ?`), nostrID).Scan(&apID)
 	if err != nil {
 		return "", false
 	}
@@ -279,7 +280,7 @@ func (s *Store) GetNostrIDForObject(apID string) (string, bool) {
 		return v, true
 	}
 	var nostrID string
-	err := s.db.QueryRow(`SELECT nostr_id FROM objects WHERE ap_id = `+s.ph(), apID).Scan(&nostrID)
+	err := s.db.QueryRow(s.rebind(`SELECT nostr_id FROM objects WHERE ap_id = ?`), apID).Scan(&nostrID)
 	if err != nil {
 		return "", false
 	}
@@ -293,12 +294,7 @@ func (s *Store) GetNostrIDForObject(apID string) (string, bool) {
 // kind-5 deletion event is processed so that stale mappings cannot cause ghost
 // re-deliveries or false-positive idempotency hits.
 func (s *Store) DeleteObject(apID, nostrID string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `DELETE FROM objects WHERE ap_id = ? AND nostr_id = ?`
-	} else {
-		q = `DELETE FROM objects WHERE ap_id = $1 AND nostr_id = $2`
-	}
+	q := s.rebind(`DELETE FROM objects WHERE ap_id = ? AND nostr_id = ?`)
 	_, err := s.db.Exec(q, apID, nostrID)
 	// Evict from both caches regardless of whether a DB row was found.
 	s.objectsByAP.Remove(apID)
@@ -308,12 +304,7 @@ func (s *Store) DeleteObject(apID, nostrID string) error {
 
 // AddObject stores an ActivityPub ↔ Nostr object ID mapping.
 func (s *Store) AddObject(apID, nostrID string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `INSERT OR IGNORE INTO objects (ap_id, nostr_id) VALUES (?, ?)`
-	} else {
-		q = `INSERT INTO objects (ap_id, nostr_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`
-	}
+	q := s.rebind(`INSERT INTO objects (ap_id, nostr_id) VALUES (?, ?) ON CONFLICT DO NOTHING`)
 	_, err := s.db.Exec(q, apID, nostrID)
 	if err == nil {
 		s.objectsByNostr.Add(nostrID, apID)
@@ -326,31 +317,21 @@ func (s *Store) AddObject(apID, nostrID string) error {
 
 // AddFollow records that followerID follows followedID.
 func (s *Store) AddFollow(followerID, followedID string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `INSERT OR IGNORE INTO follows (follower_id, followed_id) VALUES (?, ?)`
-	} else {
-		q = `INSERT INTO follows (follower_id, followed_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`
-	}
+	q := s.rebind(`INSERT INTO follows (follower_id, followed_id) VALUES (?, ?) ON CONFLICT DO NOTHING`)
 	_, err := s.db.Exec(q, followerID, followedID)
 	return err
 }
 
 // RemoveFollow removes a follow relationship.
 func (s *Store) RemoveFollow(followerID, followedID string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `DELETE FROM follows WHERE follower_id = ? AND followed_id = ?`
-	} else {
-		q = `DELETE FROM follows WHERE follower_id = $1 AND followed_id = $2`
-	}
+	q := s.rebind(`DELETE FROM follows WHERE follower_id = ? AND followed_id = ?`)
 	_, err := s.db.Exec(q, followerID, followedID)
 	return err
 }
 
 // GetFollowers returns all follower IDs for a given followed ID.
 func (s *Store) GetFollowers(followedID string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT follower_id FROM follows WHERE followed_id = `+s.ph(), followedID)
+	rows, err := s.db.Query(s.rebind(`SELECT follower_id FROM follows WHERE followed_id = ?`), followedID)
 	if err != nil {
 		return nil, err
 	}
@@ -360,12 +341,7 @@ func (s *Store) GetFollowers(followedID string) ([]string, error) {
 // GetAPFollowers returns only ActivityPub follower IDs (those starting with "http")
 // for a given followed ID. Bluesky entries (prefixed "bsky:") are excluded.
 func (s *Store) GetAPFollowers(followedID string) ([]string, error) {
-	var q string
-	if s.driver == "sqlite" {
-		q = `SELECT follower_id FROM follows WHERE followed_id = ? AND follower_id LIKE 'http%'`
-	} else {
-		q = `SELECT follower_id FROM follows WHERE followed_id = $1 AND follower_id LIKE 'http%'`
-	}
+	q := s.rebind(`SELECT follower_id FROM follows WHERE followed_id = ? AND follower_id LIKE 'http%'`)
 	rows, err := s.db.Query(q, followedID)
 	if err != nil {
 		return nil, err
@@ -376,12 +352,7 @@ func (s *Store) GetAPFollowers(followedID string) ([]string, error) {
 // GetBskyFollowers returns only Bluesky follower IDs (those starting with "bsky:")
 // for a given followed ID.
 func (s *Store) GetBskyFollowers(followedID string) ([]string, error) {
-	var q string
-	if s.driver == "sqlite" {
-		q = `SELECT follower_id FROM follows WHERE followed_id = ? AND follower_id LIKE 'bsky:%'`
-	} else {
-		q = `SELECT follower_id FROM follows WHERE followed_id = $1 AND follower_id LIKE 'bsky:%'`
-	}
+	q := s.rebind(`SELECT follower_id FROM follows WHERE followed_id = ? AND follower_id LIKE 'bsky:%'`)
 	rows, err := s.db.Query(q, followedID)
 	if err != nil {
 		return nil, err
@@ -391,7 +362,7 @@ func (s *Store) GetBskyFollowers(followedID string) ([]string, error) {
 
 // GetFollowing returns all followed IDs for a given follower ID.
 func (s *Store) GetFollowing(followerID string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT followed_id FROM follows WHERE follower_id = `+s.ph(), followerID)
+	rows, err := s.db.Query(s.rebind(`SELECT followed_id FROM follows WHERE follower_id = ?`), followerID)
 	if err != nil {
 		return nil, err
 	}
@@ -401,12 +372,7 @@ func (s *Store) GetFollowing(followerID string) ([]string, error) {
 // GetAPFollowing returns only ActivityPub followed IDs (those starting with "http")
 // for a given follower ID. Bluesky entries (prefixed "bsky:") are excluded.
 func (s *Store) GetAPFollowing(followerID string) ([]string, error) {
-	var q string
-	if s.driver == "sqlite" {
-		q = `SELECT followed_id FROM follows WHERE follower_id = ? AND followed_id LIKE 'http%'`
-	} else {
-		q = `SELECT followed_id FROM follows WHERE follower_id = $1 AND followed_id LIKE 'http%'`
-	}
+	q := s.rebind(`SELECT followed_id FROM follows WHERE follower_id = ? AND followed_id LIKE 'http%'`)
 	rows, err := s.db.Query(q, followerID)
 	if err != nil {
 		return nil, err
@@ -417,12 +383,7 @@ func (s *Store) GetAPFollowing(followerID string) ([]string, error) {
 // GetBskyFollowing returns only Bluesky followed IDs (those starting with "bsky:")
 // for a given follower ID.
 func (s *Store) GetBskyFollowing(followerID string) ([]string, error) {
-	var q string
-	if s.driver == "sqlite" {
-		q = `SELECT followed_id FROM follows WHERE follower_id = ? AND followed_id LIKE 'bsky:%'`
-	} else {
-		q = `SELECT followed_id FROM follows WHERE follower_id = $1 AND followed_id LIKE 'bsky:%'`
-	}
+	q := s.rebind(`SELECT followed_id FROM follows WHERE follower_id = ? AND followed_id LIKE 'bsky:%'`)
 	rows, err := s.db.Query(q, followerID)
 	if err != nil {
 		return nil, err
@@ -434,12 +395,7 @@ func (s *Store) GetBskyFollowing(followerID string) ([]string, error) {
 
 // StoreActorKey persists a derived Nostr pubkey → AP actor URL mapping.
 func (s *Store) StoreActorKey(pubkey, apActorURL string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `INSERT OR IGNORE INTO actor_keys (pubkey, ap_actor_url) VALUES (?, ?)`
-	} else {
-		q = `INSERT INTO actor_keys (pubkey, ap_actor_url) VALUES ($1, $2) ON CONFLICT DO NOTHING`
-	}
+	q := s.rebind(`INSERT INTO actor_keys (pubkey, ap_actor_url) VALUES (?, ?) ON CONFLICT DO NOTHING`)
 	_, err := s.db.Exec(q, pubkey, apActorURL)
 	return err
 }
@@ -457,7 +413,7 @@ func (s *Store) GetAllActorURLs() ([]string, error) {
 // GetActorForKey returns the AP actor URL for a derived Nostr pubkey, if known.
 func (s *Store) GetActorForKey(pubkey string) (string, bool) {
 	var apActorURL string
-	err := s.db.QueryRow(`SELECT ap_actor_url FROM actor_keys WHERE pubkey = `+s.ph(), pubkey).Scan(&apActorURL)
+	err := s.db.QueryRow(s.rebind(`SELECT ap_actor_url FROM actor_keys WHERE pubkey = ?`), pubkey).Scan(&apActorURL)
 	if err != nil {
 		return "", false
 	}
@@ -468,12 +424,7 @@ func (s *Store) GetActorForKey(pubkey string) (string, bool) {
 
 // SetKV upserts a key-value pair. Used for persistent state like polling cursors.
 func (s *Store) SetKV(key, value string) error {
-	var q string
-	if s.driver == "sqlite" {
-		q = `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`
-	} else {
-		q = `INSERT INTO kv (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`
-	}
+	q := s.rebind(`INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 	_, err := s.db.Exec(q, key, value)
 	return err
 }
@@ -481,7 +432,7 @@ func (s *Store) SetKV(key, value string) error {
 // GetKV retrieves a value by key. Returns ("", false) if not found.
 func (s *Store) GetKV(key string) (string, bool) {
 	var value string
-	err := s.db.QueryRow(`SELECT value FROM kv WHERE key = `+s.ph(), key).Scan(&value)
+	err := s.db.QueryRow(s.rebind(`SELECT value FROM kv WHERE key = ?`), key).Scan(&value)
 	if err != nil {
 		return "", false
 	}
@@ -502,12 +453,7 @@ type AuditLogEntry struct {
 // multi-year deployments. Returns the number of rows removed.
 func (s *Store) CleanupAuditLog(maxAge time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-maxAge).Format(time.RFC3339Nano)
-	var q string
-	if s.driver == "sqlite" {
-		q = `DELETE FROM audit_log WHERE ts < ?`
-	} else {
-		q = `DELETE FROM audit_log WHERE ts < $1`
-	}
+	q := s.rebind(`DELETE FROM audit_log WHERE ts < ?`)
 	result, err := s.db.Exec(q, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("audit log cleanup: %w", err)
@@ -519,24 +465,14 @@ func (s *Store) CleanupAuditLog(maxAge time.Duration) (int64, error) {
 // call — the caller should log but not propagate any error.
 func (s *Store) WriteAuditLog(action, detail string) error {
 	ts := time.Now().UTC().Format(time.RFC3339Nano)
-	var q string
-	if s.driver == "sqlite" {
-		q = `INSERT INTO audit_log (ts, action, detail) VALUES (?, ?, ?)`
-	} else {
-		q = `INSERT INTO audit_log (ts, action, detail) VALUES ($1, $2, $3)`
-	}
+	q := s.rebind(`INSERT INTO audit_log (ts, action, detail) VALUES (?, ?, ?)`)
 	_, err := s.db.Exec(q, ts, action, detail)
 	return err
 }
 
 // GetAuditLog returns up to limit entries from the audit log, newest first.
 func (s *Store) GetAuditLog(limit int) ([]AuditLogEntry, error) {
-	var q string
-	if s.driver == "sqlite" {
-		q = `SELECT ts, action, detail FROM audit_log ORDER BY ts DESC LIMIT ?`
-	} else {
-		q = `SELECT ts, action, detail FROM audit_log ORDER BY ts DESC LIMIT $1`
-	}
+	q := s.rebind(`SELECT ts, action, detail FROM audit_log ORDER BY ts DESC LIMIT ?`)
 	rows, err := s.db.Query(q, limit)
 	if err != nil {
 		return nil, err
@@ -580,22 +516,12 @@ func (s *Store) Stats(followedID string) (StoreStats, error) {
 	var st StoreStats
 
 	// ── Query 1: follower counts split by bridge type ──────────────────────────
-	var followersQ string
-	if s.driver == "sqlite" {
-		followersQ = `
+	followersQ := s.rebind(`
 			SELECT
 				COUNT(*) FILTER (WHERE follower_id LIKE 'http%') AS ap_followers,
 				COUNT(*) FILTER (WHERE follower_id LIKE 'bsky:%') AS bsky_followers
 			FROM follows
-			WHERE followed_id = ?`
-	} else {
-		followersQ = `
-			SELECT
-				COUNT(*) FILTER (WHERE follower_id LIKE 'http%') AS ap_followers,
-				COUNT(*) FILTER (WHERE follower_id LIKE 'bsky:%') AS bsky_followers
-			FROM follows
-			WHERE followed_id = $1`
-	}
+			WHERE followed_id = ?`)
 	if err := s.db.QueryRow(followersQ, followedID).Scan(&st.FollowerCount, &st.BskyFollowerCount); err != nil {
 		return st, err
 	}
@@ -651,7 +577,7 @@ func scanStringRows(rows *sql.Rows) ([]string, error) {
 func (s *Store) GetLocalObjectCount(prefix string) (int, error) {
 	var n int
 	err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM objects WHERE ap_id LIKE `+s.ph(),
+		s.rebind(`SELECT COUNT(*) FROM objects WHERE ap_id LIKE ?`),
 		prefix+"%",
 	).Scan(&n)
 	return n, err
@@ -690,13 +616,35 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Driver returns "sqlite" or "postgres".
 func (s *Store) Driver() string { return s.driver }
 
-// ph returns the SQL placeholder token for a single-argument query.
-// SQLite uses ? and PostgreSQL uses $1.
-func (s *Store) ph() string {
-	if s.driver == "postgres" {
-		return "$1"
+// rebind adapts a query written with ? placeholders to the Store's driver.
+func (s *Store) rebind(q string) string { return Rebind(s.driver, q) }
+
+// Rebind converts ? placeholders to PostgreSQL's $1, $2, … form when driver is
+// "postgres" and returns q unchanged otherwise, so each query is written once.
+// Question marks inside single-quoted SQL string literals are left alone.
+func Rebind(driver, q string) string {
+	if driver != "postgres" {
+		return q
 	}
-	return "?"
+	var b strings.Builder
+	b.Grow(len(q) + 8)
+	n := 0
+	inString := false
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		switch {
+		case c == '\'':
+			inString = !inString
+			b.WriteByte(c)
+		case c == '?' && !inString:
+			n++
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(n))
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // sqliteMaxConns is the SQLite connection pool size.
